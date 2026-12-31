@@ -79,7 +79,7 @@ func (f *fakeRecallReader) GetStats(context.Context) (*IndexStats, error) {
 	return &stats, nil
 }
 
-func TestRecallRetainsMatchesNeighborsAndTailAcrossAgents(t *testing.T) {
+func TestRecallFramesMatchesWithTheirExchangeAcrossAgents(t *testing.T) {
 	now := time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC)
 	base := t.TempDir()
 	repo := filepath.Join(base, "sgrep")
@@ -95,12 +95,15 @@ func TestRecallRetainsMatchesNeighborsAndTailAcrossAgents(t *testing.T) {
 		sessions: map[string]*Session{
 			"codex-session": {
 				ID: "codex-session", Agent: AgentCodexCLI, ProjectPath: repo, ProjectName: "sgrep", StartedAt: now,
+				// An agent session: after a prompt, each assistant message is
+				// its own turn without a prompt.
 				Turns: []Turn{
 					{Index: 0, UserContent: "initial request", AssistContent: "initial answer"},
-					{Index: 1, UserContent: "incremental indexing question", AssistContent: "first decision"},
-					{Index: 2, UserContent: "follow up", AssistContent: "supporting detail"},
-					{Index: 3, UserContent: "remaining work", AssistContent: "open item"},
-					{Index: 4, UserContent: "tests", AssistContent: "tests passed"},
+					{Index: 1, UserContent: "how should incremental indexing work?", AssistContent: "checking the indexer"},
+					{Index: 2, AssistContent: "the indexer rehashes whole sessions"},
+					{Index: 3, AssistContent: "decision: hash each turn"},
+					{Index: 4, UserContent: "remaining work", AssistContent: "open item"},
+					{Index: 5, UserContent: "tests", AssistContent: "tests passed"},
 				},
 			},
 			"claude-session": {
@@ -122,9 +125,9 @@ func TestRecallRetainsMatchesNeighborsAndTailAcrossAgents(t *testing.T) {
 	retriever := &fakeRecallRetriever{results: []SearchResult{
 		{TurnID: "sibling-session:0", SessionID: "sibling-session", TurnIndex: 0, UserContent: "indexing", AssistContent: "sibling secret"},
 		{TurnID: "parent-session:0", SessionID: "parent-session", TurnIndex: 0, UserContent: "indexing", AssistContent: "parent secret"},
-		{TurnID: "codex-session:1", SessionID: "codex-session", TurnIndex: 1, UserContent: "incremental indexing question", AssistContent: "first decision"},
+		{TurnID: "codex-session:2", SessionID: "codex-session", TurnIndex: 2, AssistContent: "the indexer rehashes whole sessions"},
 		{TurnID: "claude-session:0", SessionID: "claude-session", TurnIndex: 0, UserContent: "indexing", AssistContent: "alternative approach"},
-		{TurnID: "codex-session:3", SessionID: "codex-session", TurnIndex: 3, UserContent: "remaining work", AssistContent: "open item"},
+		{TurnID: "codex-session:4", SessionID: "codex-session", TurnIndex: 4, UserContent: "remaining work", AssistContent: "open item"},
 	}}
 	service := &RecallService{turns: retriever, sessions: reader}
 
@@ -147,20 +150,38 @@ func TestRecallRetainsMatchesNeighborsAndTailAcrossAgents(t *testing.T) {
 	if response.Sessions[0].SessionID != "codex-session" || response.Sessions[0].Affinity != "current" {
 		t.Fatalf("first session = %+v, want current codex session", response.Sessions[0])
 	}
-	if len(response.Sessions[0].Evidence) != 5 {
-		t.Fatalf("codex evidence = %+v, want all five deduplicated turns", response.Sessions[0].Evidence)
+	// Turn 2 matched: its exchange opens with turn 1's prompt and closes with
+	// turn 3's message, and turn 4's prompt follows. Turn 4 also matched, and
+	// turns 4 and 5 are the tail. Turn 0 belongs to no matched exchange.
+	want := []struct {
+		turn      int
+		user      string
+		assistant string
+		reasons   []string
+	}{
+		{1, "how should incremental indexing work?", "", []string{"exchange_start"}},
+		{2, "", "the indexer rehashes whole sessions", []string{"match"}},
+		{3, "", "decision: hash each turn", []string{"exchange_end"}},
+		{4, "remaining work", "open item", []string{"match", "next_prompt", "tail"}},
+		{5, "tests", "tests passed", []string{"next_prompt", "tail"}},
 	}
-	var matchedTail bool
-	for _, evidence := range response.Sessions[0].Evidence {
-		if evidence.Citation == "" || !strings.HasPrefix(evidence.SourceRef, "conv://codex/") || !evidence.Untrusted {
-			t.Fatalf("invalid evidence provenance: %+v", evidence)
-		}
-		if evidence.TurnIndex == 3 && containsString(evidence.Reasons, "match") && containsString(evidence.Reasons, "tail") {
-			matchedTail = true
-		}
+	evidence := response.Sessions[0].Evidence
+	if len(evidence) != len(want) {
+		t.Fatalf("codex evidence = %+v, want turns 1-5", evidence)
 	}
-	if !matchedTail {
-		t.Fatal("turn 3 did not retain both match and tail reasons")
+	for i, w := range want {
+		got := evidence[i]
+		if got.TurnIndex != w.turn || got.User != w.user || got.Assistant != w.assistant {
+			t.Fatalf("evidence %d = turn %d user %q assistant %q, want turn %d user %q assistant %q", i, got.TurnIndex, got.User, got.Assistant, w.turn, w.user, w.assistant)
+		}
+		for _, reason := range w.reasons {
+			if !containsString(got.Reasons, reason) {
+				t.Fatalf("turn %d reasons = %v, want %q", got.TurnIndex, got.Reasons, reason)
+			}
+		}
+		if got.Citation == "" || !strings.HasPrefix(got.SourceRef, "conv://codex/") || !got.Untrusted {
+			t.Fatalf("invalid evidence provenance: %+v", got)
+		}
 	}
 }
 

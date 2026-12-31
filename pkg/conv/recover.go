@@ -270,23 +270,29 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 			if matchIndex == 0 {
 				priority = 0
 			}
-			addRecallTurn(&response.Sessions[i], group.session, match.result.TurnIndex, "match", match.rank, priority, i, priorities, opts.MaxBytes)
+			addRecallTurn(&response.Sessions[i], group.session, match.result.TurnIndex, "match", match.rank, priority, i, priorities, opts.MaxBytes, recallBothFields)
 		}
+		turns := group.session.Turns
 		for _, match := range group.matches {
-			position := turnPosition(group.session.Turns, match.result.TurnIndex)
+			position := turnPosition(turns, match.result.TurnIndex)
 			if position < 0 {
 				continue
 			}
-			if position > 0 {
-				addRecallTurn(&response.Sessions[i], group.session, group.session.Turns[position-1].Index, "before", 0, 2, i, priorities, opts.MaxBytes)
-			}
-			if position+1 < len(group.session.Turns) {
-				addRecallTurn(&response.Sessions[i], group.session, group.session.Turns[position+1].Index, "after", 0, 2, i, priorities, opts.MaxBytes)
+			// Frame the match with its exchange: the prompt that opened it,
+			// the assistant message that closed it, and the next prompt. In
+			// agent sessions most turns are assistant messages without a
+			// prompt, so the subject of a match is often only in the opening
+			// prompt and its outcome only in the closing message.
+			start, end := exchangeBounds(turns, position)
+			addRecallTurn(&response.Sessions[i], group.session, turns[start].Index, "exchange_start", 0, 2, i, priorities, opts.MaxBytes, recallUserField)
+			addRecallTurn(&response.Sessions[i], group.session, turns[end].Index, "exchange_end", 0, 2, i, priorities, opts.MaxBytes, recallAssistantField)
+			if end+1 < len(turns) {
+				addRecallTurn(&response.Sessions[i], group.session, turns[end+1].Index, "next_prompt", 0, 2, i, priorities, opts.MaxBytes, recallUserField)
 			}
 		}
-		completed := completedTurnIndexes(group.session.Turns, 2)
+		completed := completedTurnIndexes(turns, 2)
 		for _, turnIndex := range completed {
-			addRecallTurn(&response.Sessions[i], group.session, turnIndex, "tail", 0, 3, i, priorities, opts.MaxBytes)
+			addRecallTurn(&response.Sessions[i], group.session, turnIndex, "tail", 0, 3, i, priorities, opts.MaxBytes, recallBothFields)
 		}
 	}
 
@@ -457,25 +463,20 @@ func buildRecallSession(group recallSessionGroup, index int) RecallSession {
 	}
 }
 
-func addRecallTurn(dst *RecallSession, session *Session, turnIndex int, reason string, matchRank, priority, sessionRank int, priorities map[evidenceKey]evidencePriority, maxBytes int) {
+// recallFields selects which sides of a turn an evidence entry shows.
+type recallFields int
+
+const (
+	recallUserField recallFields = 1 << iota
+	recallAssistantField
+	recallBothFields = recallUserField | recallAssistantField
+)
+
+func addRecallTurn(dst *RecallSession, session *Session, turnIndex int, reason string, matchRank, priority, sessionRank int, priorities map[evidenceKey]evidencePriority, maxBytes int, fields recallFields) {
 	position := turnPosition(session.Turns, turnIndex)
 	if position < 0 {
 		return
 	}
-	key := evidenceKey{sessionID: session.ID, turnIndex: turnIndex}
-	for i := range dst.Evidence {
-		if dst.Evidence[i].TurnIndex == turnIndex {
-			dst.Evidence[i].Reasons = appendReason(dst.Evidence[i].Reasons, reason)
-			if reason == "match" && (dst.Evidence[i].MatchRank == 0 || matchRank < dst.Evidence[i].MatchRank) {
-				dst.Evidence[i].MatchRank = matchRank
-			}
-			if old := priorities[key]; priority < old.priority {
-				priorities[key] = evidencePriority{priority: priority, session: sessionRank, matchRank: matchRank}
-			}
-			return
-		}
-	}
-
 	turn := session.Turns[position]
 	perFieldLimit := maxBytes / 5
 	if perFieldLimit < 512 {
@@ -484,21 +485,61 @@ func addRecallTurn(dst *RecallSession, session *Session, turnIndex int, reason s
 	if perFieldLimit > 4096 {
 		perFieldLimit = 4096
 	}
-	user, userTruncated := truncateMiddleBytes(turn.UserContent, perFieldLimit)
-	assistant, assistantTruncated := truncateMiddleBytes(turn.AssistContent, perFieldLimit)
+	// fill adds the selected sides that the entry does not show yet.
+	fill := func(evidence *RecallEvidence) {
+		var truncated bool
+		if fields&recallUserField != 0 && evidence.User == "" {
+			evidence.User, truncated = truncateMiddleBytes(turn.UserContent, perFieldLimit)
+			evidence.Truncated = evidence.Truncated || truncated
+		}
+		if fields&recallAssistantField != 0 && evidence.Assistant == "" {
+			evidence.Assistant, truncated = truncateMiddleBytes(turn.AssistContent, perFieldLimit)
+			evidence.Truncated = evidence.Truncated || truncated
+		}
+	}
+
+	key := evidenceKey{sessionID: session.ID, turnIndex: turnIndex}
+	for i := range dst.Evidence {
+		if dst.Evidence[i].TurnIndex == turnIndex {
+			dst.Evidence[i].Reasons = appendReason(dst.Evidence[i].Reasons, reason)
+			if reason == "match" && (dst.Evidence[i].MatchRank == 0 || matchRank < dst.Evidence[i].MatchRank) {
+				dst.Evidence[i].MatchRank = matchRank
+			}
+			fill(&dst.Evidence[i])
+			if old := priorities[key]; priority < old.priority {
+				priorities[key] = evidencePriority{priority: priority, session: sessionRank, matchRank: matchRank}
+			}
+			return
+		}
+	}
+
 	hash := sha256.Sum256([]byte(turn.UserContent + "\x00" + turn.AssistContent))
-	dst.Evidence = append(dst.Evidence, RecallEvidence{
+	evidence := RecallEvidence{
 		SourceRef:   fmt.Sprintf("conv://%s/%s/turn/%d", session.Agent, url.PathEscape(session.ID), turnIndex),
 		TurnIndex:   turnIndex,
 		Reasons:     []string{reason},
 		MatchRank:   matchRank,
-		User:        user,
-		Assistant:   assistant,
 		ContentHash: hex.EncodeToString(hash[:]),
-		Truncated:   userTruncated || assistantTruncated,
 		Untrusted:   true,
-	})
+	}
+	fill(&evidence)
+	dst.Evidence = append(dst.Evidence, evidence)
 	priorities[key] = evidencePriority{priority: priority, session: sessionRank, matchRank: matchRank}
+}
+
+// exchangeBounds returns the positions of the first and last turns of the
+// exchange holding position: the exchange starts at the nearest turn with a
+// user prompt and runs until the next one.
+func exchangeBounds(turns []Turn, position int) (int, int) {
+	start := position
+	for start > 0 && strings.TrimSpace(turns[start].UserContent) == "" {
+		start--
+	}
+	end := position
+	for end+1 < len(turns) && strings.TrimSpace(turns[end+1].UserContent) == "" {
+		end++
+	}
+	return start, end
 }
 
 func appendReason(reasons []string, reason string) []string {
