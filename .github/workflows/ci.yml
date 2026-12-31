@@ -87,6 +87,9 @@ jobs:
         with:
           # Keep this in sync with GOLANGCI_LINT_VERSION in the Makefile.
           version: v2.13.1
+          # Build golangci-lint with the runner's Go, as make lint does; a
+          # prebuilt binary cannot load a newer Go patch release's stdlib.
+          install-mode: goinstall
           args: --timeout=5m --build-tags=sqlite_vec
 
   build:
