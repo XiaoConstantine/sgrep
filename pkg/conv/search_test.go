@@ -355,14 +355,19 @@ func TestParseAgentType(t *testing.T) {
 		{"opencode", AgentOpenCode},
 		{"pi", AgentPiMono},
 		{"pi-mono", AgentPiMono},
-		{"unknown", AgentAll},
+		{"all", AgentAll},
 		{"", AgentAll},
 	}
 
 	for _, tt := range tests {
-		result := ParseAgentType(tt.input)
-		if result != tt.expected {
-			t.Errorf("ParseAgentType(%q) = %s, want %s", tt.input, result, tt.expected)
+		result, err := ParseAgentType(tt.input)
+		if err != nil || result != tt.expected {
+			t.Errorf("ParseAgentType(%q) = %s, %v, want %s", tt.input, result, err, tt.expected)
+		}
+	}
+	for _, input := range []string{"amp", "Claude", "unknown"} {
+		if result, err := ParseAgentType(input); err == nil {
+			t.Errorf("ParseAgentType(%q) = %s, want error", input, result)
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -124,7 +125,6 @@ type recallSessionGroup struct {
 	session *Session
 	matches []rankedRecallTurn
 	score   float64
-	current bool
 }
 
 type rankedRecallTurn struct {
@@ -157,14 +157,14 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 		return response, nil
 	}
 
-	cwd, err := canonicalCurrentDir(opts.CurrentDir)
+	projectRoot, projectRoots, err := recallProjectRoots(opts.CurrentDir)
 	if err != nil {
 		response.Status = RecallInvalidRequest
 		response.Warnings = append(response.Warnings, RecallWarning{Code: "invalid_cwd", Message: err.Error()})
 		finalizeRecallBudget(response)
 		return response, nil
 	}
-	response.CurrentProject = cwd
+	response.CurrentProject = projectRoot
 
 	stats, err := s.sessions.GetStats(ctx)
 	if err != nil {
@@ -194,6 +194,7 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 	searchOpts.Limit = 60
 	searchOpts.Threshold = 0.35
 	searchOpts.UseHybrid = true
+	searchOpts.ProjectRoots = projectRoots
 	results, searchErr := s.turns.RetrieveTurns(ctx, query, searchOpts)
 	if searchErr != nil {
 		searchOpts.ExactMatch = true
@@ -209,7 +210,7 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 		response.RetrievalMode = "lexical_fallback"
 		response.Warnings = append(response.Warnings, RecallWarning{Code: "semantic_fallback", Message: "semantic retrieval failed; results use lexical matching only"})
 	}
-	groups, inconsistent := s.groupRecallResults(ctx, results, cwd)
+	groups, inconsistent := s.groupRecallResults(ctx, results, projectRoots)
 	if s.snapshot != nil {
 		currentGeneration, generationErr := s.snapshot.ConversationGeneration(ctx)
 		if generationErr != nil {
@@ -232,7 +233,7 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 		}
 		results, err = s.turns.RetrieveTurns(ctx, query, searchOpts)
 		if err == nil {
-			groups, inconsistent = s.groupRecallResults(ctx, results, cwd)
+			groups, inconsistent = s.groupRecallResults(ctx, results, projectRoots)
 		}
 		if s.snapshot != nil && err == nil {
 			currentGeneration, generationErr := s.snapshot.ConversationGeneration(ctx)
@@ -324,22 +325,50 @@ func newRecallResponse(query string, maxBytes int) *RecallResponse {
 	}
 }
 
-func canonicalCurrentDir(dir string) (string, error) {
+// recallProjectRoots resolves dir (default: the working directory) to the
+// project recall may read: the nearest ancestor containing .git, or dir itself
+// outside a repository. It returns that root and every spelling of it to match
+// against stored session paths, because agents may record either the logical
+// or the symlink-resolved path.
+func recallProjectRoots(dir string) (string, []string, error) {
 	if dir == "" {
 		var err error
-		dir, err = filepath.Abs(".")
+		dir, err = os.Getwd()
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return filepath.Clean(abs), nil
+	root := findRepositoryRoot(filepath.Clean(abs))
+	roots := []string{root}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		if resolvedRoot := findRepositoryRoot(resolved); resolvedRoot != root {
+			roots = append(roots, resolvedRoot)
+		}
+	}
+	for _, candidate := range roots {
+		if filepath.Dir(candidate) == candidate {
+			return "", nil, fmt.Errorf("refusing to recall across the whole filesystem from %s; run from a project directory or pass --cwd", candidate)
+		}
+	}
+	return root, roots, nil
 }
 
-func (s *RecallService) groupRecallResults(ctx context.Context, results []SearchResult, cwd string) ([]recallSessionGroup, bool) {
+func findRepositoryRoot(dir string) string {
+	for current := dir; ; current = filepath.Dir(current) {
+		if _, err := os.Lstat(filepath.Join(current, ".git")); err == nil {
+			return current
+		}
+		if filepath.Dir(current) == current {
+			return dir
+		}
+	}
+}
+
+func (s *RecallService) groupRecallResults(ctx context.Context, results []SearchResult, projectRoots []string) ([]recallSessionGroup, bool) {
 	bySession := make(map[string]*recallSessionGroup)
 	seenTurns := make(map[string]struct{})
 	blockedSessions := make(map[string]struct{})
@@ -358,7 +387,13 @@ func (s *RecallService) groupRecallResults(ctx context.Context, results []Search
 			if err != nil {
 				continue
 			}
-			group = &recallSessionGroup{session: session, current: isCurrentProject(session.ProjectPath, cwd)}
+			if !withinProjectRoots(session.ProjectPath, projectRoots) {
+				// Retrieval already filters by project; this guards against a
+				// retriever that ignores the filter.
+				blockedSessions[result.SessionID] = struct{}{}
+				continue
+			}
+			group = &recallSessionGroup{session: session}
 			bySession[result.SessionID] = group
 		}
 		position := turnPosition(group.session.Turns, result.TurnIndex)
@@ -378,9 +413,6 @@ func (s *RecallService) groupRecallResults(ctx context.Context, results []Search
 
 	groups := make([]recallSessionGroup, 0, len(bySession))
 	for _, group := range bySession {
-		if group.current {
-			group.score += 0.25 / 61.0
-		}
 		groups = append(groups, *group)
 	}
 	sort.SliceStable(groups, func(i, j int) bool {
@@ -395,26 +427,21 @@ func (s *RecallService) groupRecallResults(ctx context.Context, results []Search
 	return groups, inconsistent
 }
 
-func isCurrentProject(projectPath, cwd string) bool {
-	if projectPath == "" || cwd == "" {
+func withinProjectRoots(projectPath string, roots []string) bool {
+	if projectPath == "" || !filepath.IsAbs(projectPath) {
 		return false
 	}
-	project, err := filepath.Abs(projectPath)
-	if err != nil {
-		return false
+	project := filepath.Clean(projectPath)
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, project)
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+			return true
+		}
 	}
-	rel, err := filepath.Rel(filepath.Clean(project), filepath.Clean(cwd))
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	return false
 }
 
 func buildRecallSession(group recallSessionGroup, index int) RecallSession {
-	affinity := "other"
-	if group.current {
-		affinity = "current"
-	}
 	return RecallSession{
 		SourceID:    fmt.Sprintf("S%d", index+1),
 		Agent:       group.session.Agent,
@@ -425,7 +452,7 @@ func buildRecallSession(group recallSessionGroup, index int) RecallSession {
 		GitCommit:   group.session.GitCommit,
 		StartedAt:   group.session.StartedAt,
 		EndedAt:     group.session.EndedAt,
-		Affinity:    affinity,
+		Affinity:    "current",
 		Evidence:    make([]RecallEvidence, 0),
 	}
 }

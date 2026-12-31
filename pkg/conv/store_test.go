@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -480,6 +481,38 @@ func TestKeywordSearchAppliesFiltersAndLabelsResults(t *testing.T) {
 	}
 	if results[0].MatchType != "keyword" {
 		t.Fatalf("expected keyword match type, got %q", results[0].MatchType)
+	}
+
+	for _, session := range []*Session{
+		{ID: "session-auth-sub", Agent: AgentPiMono, ProjectPath: "/repo/auth/service", Turns: []Turn{{Index: 0, UserContent: "authentication", AssistContent: "subdirectory"}}},
+		{ID: "session-auth-sibling", Agent: AgentPiMono, ProjectPath: "/repo/auth-2", Turns: []Turn{{Index: 0, UserContent: "authentication", AssistContent: "sibling"}}},
+		{ID: "session-cafe", Agent: AgentPiMono, ProjectPath: "/repo/café/api", Turns: []Turn{{Index: 0, UserContent: "authentication", AssistContent: "unicode"}}},
+	} {
+		session.StartedAt, session.EndedAt = time.Now(), time.Now()
+		if err := store.StoreSession(ctx, session); err != nil {
+			t.Fatalf("failed to store session: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		roots []string
+		want  []string
+	}{
+		{[]string{"/repo/auth"}, []string{"session-auth-claude", "session-auth-codex", "session-auth-sub"}},
+		{[]string{"/repo/café"}, []string{"session-cafe"}},
+		{[]string{"/repo/au"}, nil},
+	} {
+		results, err := store.KeywordSearch(ctx, "authentication", SearchOptions{Limit: 10, Agent: AgentAll, ProjectRoots: tc.roots})
+		if err != nil {
+			t.Fatalf("KeywordSearch(%v) failed: %v", tc.roots, err)
+		}
+		var got []string
+		for _, result := range results {
+			got = append(got, result.SessionID)
+		}
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Fatalf("KeywordSearch(%v) sessions = %v, want %v", tc.roots, got, tc.want)
+		}
 	}
 }
 

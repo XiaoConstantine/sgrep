@@ -44,7 +44,7 @@ func (s *Searcher) RetrieveTurns(ctx context.Context, query string, opts SearchO
 		return nil, fmt.Errorf("failed to generate query embedding: %w", err)
 	}
 
-	hasFilters := opts.Agent != AgentAll || opts.Project != "" || !opts.Since.IsZero() || !opts.Before.IsZero()
+	hasFilters := opts.hasSessionFilters()
 	switch {
 	case opts.UseHybrid && hasFilters:
 		return s.store.FilteredHybridSearch(ctx, queryEmb, searchterms.ExtractHybridSearchTerms(query), opts)
@@ -62,7 +62,7 @@ func (s *Searcher) Search(ctx context.Context, query string, opts SearchOptions)
 	startTime := time.Now()
 
 	fetchOpts := opts
-	hasFilters := opts.Agent != AgentAll || opts.Project != "" || !opts.Since.IsZero() || !opts.Before.IsZero()
+	hasFilters := opts.hasSessionFilters()
 	if opts.ExactMatch || !hasFilters {
 		fetchOpts.Limit *= 2
 	}
@@ -288,4 +288,9 @@ func ParseDuration(s string) (time.Duration, error) {
 	default:
 		return 0, fmt.Errorf("unknown duration unit: %c", unit)
 	}
+}
+
+// hasSessionFilters reports whether opts restricts which sessions may match.
+func (opts SearchOptions) hasSessionFilters() bool {
+	return opts.Agent != AgentAll || opts.Project != "" || len(opts.ProjectRoots) > 0 || !opts.Since.IsZero() || !opts.Before.IsZero()
 }

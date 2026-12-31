@@ -189,7 +189,7 @@ var convStatusCmd = &cobra.Command{
 func init() {
 	// Recall flags
 	convRecallCmd.Flags().IntVar(&convRecallMaxBytes, "max-bytes", conv.DefaultRecallMaxBytes, "Maximum serialized JSON response size")
-	convRecallCmd.Flags().StringVar(&convRecallCWD, "cwd", "", "Current project directory for affinity (default: working directory)")
+	convRecallCmd.Flags().StringVar(&convRecallCWD, "cwd", "", "Project directory to recall from; results are limited to its repository root (default: working directory)")
 
 	// View flags
 	convViewCmd.Flags().IntVarP(&convTurn, "turn", "n", -1, "Jump to specific turn")
@@ -255,6 +255,10 @@ func runConvSearch(cmd *cobra.Command, args []string) error {
 		return cmd.Help()
 	}
 	query := args[0]
+	agent, err := conv.ParseAgentType(convAgent)
+	if err != nil {
+		return fmt.Errorf("invalid --agent: %w", err)
+	}
 
 	ctx := context.Background()
 
@@ -277,7 +281,7 @@ func runConvSearch(cmd *cobra.Command, args []string) error {
 	opts := conv.DefaultSearchOptions()
 	opts.Limit = convLimit
 	opts.Threshold = convThreshold
-	opts.Agent = conv.ParseAgentType(convAgent)
+	opts.Agent = agent
 	opts.Project = convProject
 	opts.UseHybrid = convHybrid
 	opts.ExactMatch = convExact
@@ -585,7 +589,11 @@ func runConvIndex(cmd *cobra.Command, args []string) error {
 	// Determine which parsers to use
 	var parsers []parser.Parser
 	if convIndexSource != "" {
-		p, ok := parser.Get(conv.ParseAgentType(convIndexSource))
+		agent, err := conv.ParseAgentType(convIndexSource)
+		if err != nil {
+			return fmt.Errorf("invalid --source: %w", err)
+		}
+		p, ok := parser.Get(agent)
 		if !ok {
 			return fmt.Errorf("unknown source: %s", convIndexSource)
 		}

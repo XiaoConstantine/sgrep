@@ -2,6 +2,7 @@
 package conv
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -17,21 +18,25 @@ const (
 	AgentAll        AgentType = "all"
 )
 
-// ParseAgentType converts a string to AgentType.
-func ParseAgentType(s string) AgentType {
+// ParseAgentType converts a string to AgentType. An empty string or "all"
+// selects every agent; any other unknown name is an error so a typo or an
+// unsupported agent never silently widens a filter to all agents.
+func ParseAgentType(s string) (AgentType, error) {
 	switch s {
+	case "", "all":
+		return AgentAll, nil
 	case "claude":
-		return AgentClaudeCode
+		return AgentClaudeCode, nil
 	case "codex":
-		return AgentCodexCLI
+		return AgentCodexCLI, nil
 	case "cursor":
-		return AgentCursor
+		return AgentCursor, nil
 	case "opencode":
-		return AgentOpenCode
+		return AgentOpenCode, nil
 	case "pi", "pi-mono":
-		return AgentPiMono
+		return AgentPiMono, nil
 	default:
-		return AgentAll
+		return "", fmt.Errorf("unknown agent %q (want claude, codex, cursor, opencode, pi or all)", s)
 	}
 }
 
@@ -142,10 +147,13 @@ type HitActions struct {
 
 // SearchOptions configures conversation search behavior.
 type SearchOptions struct {
-	Limit          int       `json:"limit"`
-	Threshold      float64   `json:"threshold"`
-	Agent          AgentType `json:"agent"`
-	Project        string    `json:"project"`
+	Limit     int       `json:"limit"`
+	Threshold float64   `json:"threshold"`
+	Agent     AgentType `json:"agent"`
+	Project   string    `json:"project"`
+	// ProjectRoots restricts results to sessions whose project path equals one
+	// of these absolute directories or lies inside it.
+	ProjectRoots   []string  `json:"project_roots,omitempty"`
 	Since          time.Time `json:"since,omitempty"`
 	Before         time.Time `json:"before,omitempty"`
 	UseHybrid      bool      `json:"use_hybrid"`

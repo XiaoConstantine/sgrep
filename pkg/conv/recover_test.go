@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -79,11 +81,20 @@ func (f *fakeRecallReader) GetStats(context.Context) (*IndexStats, error) {
 
 func TestRecallRetainsMatchesNeighborsAndTailAcrossAgents(t *testing.T) {
 	now := time.Date(2026, 7, 23, 12, 0, 0, 0, time.UTC)
+	base := t.TempDir()
+	repo := filepath.Join(base, "sgrep")
+	cwd := filepath.Join(repo, "pkg", "conv")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	reader := &fakeRecallReader{
-		stats: IndexStats{TotalSessions: 2, LastIndexed: now},
+		stats: IndexStats{TotalSessions: 4, LastIndexed: now},
 		sessions: map[string]*Session{
 			"codex-session": {
-				ID: "codex-session", Agent: AgentCodexCLI, ProjectPath: "/repo/sgrep", ProjectName: "sgrep", StartedAt: now,
+				ID: "codex-session", Agent: AgentCodexCLI, ProjectPath: repo, ProjectName: "sgrep", StartedAt: now,
 				Turns: []Turn{
 					{Index: 0, UserContent: "initial request", AssistContent: "initial answer"},
 					{Index: 1, UserContent: "incremental indexing question", AssistContent: "first decision"},
@@ -93,27 +104,45 @@ func TestRecallRetainsMatchesNeighborsAndTailAcrossAgents(t *testing.T) {
 				},
 			},
 			"claude-session": {
-				ID: "claude-session", Agent: AgentClaudeCode, ProjectPath: "/repo/other", ProjectName: "other", StartedAt: now.Add(-time.Hour),
+				ID: "claude-session", Agent: AgentClaudeCode, ProjectPath: filepath.Join(repo, "docs"), ProjectName: "sgrep", StartedAt: now.Add(-time.Hour),
 				Turns: []Turn{{Index: 0, UserContent: "indexing", AssistContent: "alternative approach"}},
+			},
+			// A sibling whose path shares the repository's prefix and a parent
+			// directory are both outside the project and must never be recalled.
+			"sibling-session": {
+				ID: "sibling-session", Agent: AgentPiMono, ProjectPath: repo + "-2", ProjectName: "sgrep-2", StartedAt: now,
+				Turns: []Turn{{Index: 0, UserContent: "indexing", AssistContent: "sibling secret"}},
+			},
+			"parent-session": {
+				ID: "parent-session", Agent: AgentCodexCLI, ProjectPath: base, StartedAt: now,
+				Turns: []Turn{{Index: 0, UserContent: "indexing", AssistContent: "parent secret"}},
 			},
 		},
 	}
 	retriever := &fakeRecallRetriever{results: []SearchResult{
+		{TurnID: "sibling-session:0", SessionID: "sibling-session", TurnIndex: 0, UserContent: "indexing", AssistContent: "sibling secret"},
+		{TurnID: "parent-session:0", SessionID: "parent-session", TurnIndex: 0, UserContent: "indexing", AssistContent: "parent secret"},
 		{TurnID: "codex-session:1", SessionID: "codex-session", TurnIndex: 1, UserContent: "incremental indexing question", AssistContent: "first decision"},
 		{TurnID: "claude-session:0", SessionID: "claude-session", TurnIndex: 0, UserContent: "indexing", AssistContent: "alternative approach"},
 		{TurnID: "codex-session:3", SessionID: "codex-session", TurnIndex: 3, UserContent: "remaining work", AssistContent: "open item"},
 	}}
 	service := &RecallService{turns: retriever, sessions: reader}
 
-	response, err := service.Recall(context.Background(), "what remains from incremental indexing?", RecallOptions{MaxBytes: 24 * 1024, CurrentDir: "/repo/sgrep/pkg/conv"})
+	response, err := service.Recall(context.Background(), "what remains from incremental indexing?", RecallOptions{MaxBytes: 24 * 1024, CurrentDir: cwd})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if response.Status != RecallOK {
 		t.Fatalf("status = %q, want ok; warnings=%+v", response.Status, response.Warnings)
 	}
+	if response.CurrentProject != repo {
+		t.Fatalf("current project = %q, want repository root %q", response.CurrentProject, repo)
+	}
 	if len(response.Sessions) != 2 {
-		t.Fatalf("sessions = %d, want 2", len(response.Sessions))
+		t.Fatalf("sessions = %+v, want the two sessions inside %s", response.Sessions, repo)
+	}
+	if got := response.Sessions[1].SessionID; got != "claude-session" {
+		t.Fatalf("second session = %q, want claude-session from a repository subdirectory", got)
 	}
 	if response.Sessions[0].SessionID != "codex-session" || response.Sessions[0].Affinity != "current" {
 		t.Fatalf("first session = %+v, want current codex session", response.Sessions[0])
@@ -190,7 +219,7 @@ func TestRecallEmptyLexicalFallbackIsPartial(t *testing.T) {
 }
 
 func TestRecallRetriesWhenMatchedTurnWasReplaced(t *testing.T) {
-	session := &Session{ID: "session", Agent: AgentCodexCLI, StartedAt: time.Now(), Turns: []Turn{{Index: 0, UserContent: "new request", AssistContent: "new answer"}}}
+	session := &Session{ID: "session", Agent: AgentCodexCLI, ProjectPath: "/repo", StartedAt: time.Now(), Turns: []Turn{{Index: 0, UserContent: "new request", AssistContent: "new answer"}}}
 	retriever := &sequenceRecallRetriever{results: [][]SearchResult{
 		{{TurnID: "session:0", SessionID: "session", TurnIndex: 0, UserContent: "old request", AssistContent: "old answer"}},
 		{{TurnID: "session:0", SessionID: "session", TurnIndex: 0, UserContent: "new request", AssistContent: "new answer"}},
@@ -212,7 +241,7 @@ func TestRecallRetriesWhenMatchedTurnWasReplaced(t *testing.T) {
 }
 
 func TestRecallOmitsFirstAttemptWhenConsistencyRetryFails(t *testing.T) {
-	session := &Session{ID: "session", Agent: AgentCodexCLI, StartedAt: time.Now(), Turns: []Turn{{Index: 0, UserContent: "new request", AssistContent: "new answer"}}}
+	session := &Session{ID: "session", Agent: AgentCodexCLI, ProjectPath: "/repo", StartedAt: time.Now(), Turns: []Turn{{Index: 0, UserContent: "new request", AssistContent: "new answer"}}}
 	stale := SearchResult{TurnID: "session:0", SessionID: "session", TurnIndex: 0, UserContent: "old request", AssistContent: "old answer"}
 	retriever := &sequenceRecallRetriever{results: [][]SearchResult{{stale}, {stale}}}
 	service := &RecallService{
@@ -229,7 +258,7 @@ func TestRecallOmitsFirstAttemptWhenConsistencyRetryFails(t *testing.T) {
 }
 
 func TestRecallRetriesEmptyResultsWhenIndexGenerationChanged(t *testing.T) {
-	session := &Session{ID: "session", Agent: AgentPiMono, StartedAt: time.Now(), Turns: []Turn{{Index: 0, UserContent: "new topic", AssistContent: "new answer"}}}
+	session := &Session{ID: "session", Agent: AgentPiMono, ProjectPath: "/repo", StartedAt: time.Now(), Turns: []Turn{{Index: 0, UserContent: "new topic", AssistContent: "new answer"}}}
 	retriever := &sequenceRecallRetriever{results: [][]SearchResult{
 		{},
 		{{TurnID: "session:0", SessionID: "session", TurnIndex: 0, UserContent: "new topic", AssistContent: "new answer"}},
@@ -272,7 +301,7 @@ func TestRecallEarlyResponsesHonorValidBudget(t *testing.T) {
 
 func TestRecallOversizedSessionMetadataStillHonorsBudget(t *testing.T) {
 	id := strings.Repeat("session", 1000)
-	project := "/" + strings.Repeat("project/", 1000)
+	project := "/repo/" + strings.Repeat("project/", 1000)
 	session := &Session{ID: id, Agent: AgentClaudeCode, ProjectPath: project, StartedAt: time.Now(), Turns: []Turn{{Index: 0, UserContent: "query", AssistContent: "answer"}}}
 	service := &RecallService{
 		turns:    &fakeRecallRetriever{results: []SearchResult{{TurnID: id + ":0", SessionID: id, TurnIndex: 0, UserContent: "query", AssistContent: "answer"}}},

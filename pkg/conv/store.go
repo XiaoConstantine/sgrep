@@ -1830,6 +1830,22 @@ func buildSessionFilters(opts SearchOptions, alias string) ([]string, []interfac
 		args = append(args, "%"+opts.Project+"%", "%"+opts.Project+"%")
 	}
 
+	if len(opts.ProjectRoots) > 0 {
+		// Compare path prefixes with substr rather than LIKE so "_" and "%" in
+		// directory names stay literal, and require a separator so
+		// /work/app does not match /work/app-2.
+		var rootConditions []string
+		for _, root := range opts.ProjectRoots {
+			prefix := root
+			if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+				prefix += string(filepath.Separator)
+			}
+			rootConditions = append(rootConditions, fmt.Sprintf("%s.project_path = ? OR substr(%s.project_path, 1, length(?)) = ?", alias, alias))
+			args = append(args, root, prefix, prefix)
+		}
+		conditions = append(conditions, "("+strings.Join(rootConditions, " OR ")+")")
+	}
+
 	if !opts.Since.IsZero() {
 		conditions = append(conditions, fmt.Sprintf("%s.started_at >= ?", alias))
 		args = append(args, opts.Since)
