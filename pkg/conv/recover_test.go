@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -447,5 +448,74 @@ func TestRecallRerankOrdersMatchesAndFallsBackOnFailure(t *testing.T) {
 	}
 	if !warned {
 		t.Fatalf("warnings = %+v, want rerank_unavailable", response.Warnings)
+	}
+}
+
+func TestRecallKeepsTopMatchesAcrossSessionsAndPrunesWeakestFirst(t *testing.T) {
+	// Ranks 1-10 alternate between session A and five single-match sessions.
+	// A's matched turns are separated by unmatched turns so that no match is
+	// also the next prompt framing another match.
+	order := []struct {
+		session string
+		turn    int
+	}{{"A", 0}, {"B", 0}, {"A", 2}, {"C", 0}, {"A", 4}, {"D", 0}, {"A", 6}, {"E", 0}, {"A", 8}, {"F", 0}}
+	text := strings.Repeat("payment retry backoff detail ", 20)
+	sessions := map[string]*Session{}
+	var results []SearchResult
+	for _, o := range order {
+		session := sessions[o.session]
+		if session == nil {
+			session = &Session{ID: o.session, Agent: AgentCodexCLI, ProjectPath: "/repo", StartedAt: time.Now()}
+			sessions[o.session] = session
+		}
+		if n := len(session.Turns); n > 0 {
+			session.Turns = append(session.Turns, Turn{Index: session.Turns[n-1].Index + 1, UserContent: "unrelated", AssistContent: "unrelated"})
+		}
+		user := fmt.Sprintf("%s question %d %s", o.session, o.turn, text)
+		session.Turns = append(session.Turns, Turn{Index: o.turn, UserContent: user, AssistContent: text})
+		results = append(results, SearchResult{TurnID: fmt.Sprintf("%s:%d", o.session, o.turn), SessionID: o.session, TurnIndex: o.turn, UserContent: user, AssistContent: text})
+	}
+	service := &RecallService{
+		turns:    &fakeRecallRetriever{results: results},
+		sessions: &fakeRecallReader{stats: IndexStats{TotalSessions: len(sessions)}, sessions: sessions},
+	}
+	matchedRanks := func(response *RecallResponse) map[int]string {
+		ranks := map[int]string{}
+		for _, session := range response.Sessions {
+			for _, evidence := range session.Evidence {
+				if evidence.MatchRank > 0 {
+					ranks[evidence.MatchRank] = session.SessionID
+				}
+			}
+		}
+		return ranks
+	}
+
+	response, err := service.Recall(context.Background(), "payment retry", RecallOptions{MaxBytes: MaxRecallMaxBytes, CurrentDir: "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranks := matchedRanks(response)
+	if len(ranks) != recallMaxMatches {
+		t.Fatalf("matched ranks = %v, want the top %d", ranks, recallMaxMatches)
+	}
+	for rank := 1; rank <= recallMaxMatches; rank++ {
+		if ranks[rank] != order[rank-1].session {
+			t.Fatalf("rank %d = session %q, want %q; matched %v", rank, ranks[rank], order[rank-1].session, ranks)
+		}
+	}
+
+	response, err = service.Recall(context.Background(), "payment retry", RecallOptions{MaxBytes: MinRecallMaxBytes, CurrentDir: "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranks = matchedRanks(response)
+	if len(ranks) == 0 || len(ranks) == recallMaxMatches {
+		t.Fatalf("matched ranks under a 4 KiB budget = %v, want some but not all matches pruned", ranks)
+	}
+	for rank := 1; rank <= len(ranks); rank++ {
+		if _, ok := ranks[rank]; !ok {
+			t.Fatalf("matched ranks under a 4 KiB budget = %v, want the best-ranked matches kept", ranks)
+		}
 	}
 }

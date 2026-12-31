@@ -119,6 +119,9 @@ type RecallReranker interface {
 }
 
 const (
+	// recallMaxMatches is how many matched turns recall returns across all
+	// sessions, each framed by its exchange; the byte budget bounds the rest.
+	recallMaxMatches = 8
 	// recallRerankCandidates is how many retrieved turns the reranker reorders.
 	recallRerankCandidates = 30
 	// recallRerankDocBytes bounds each reranked document; cross-encoder cost
@@ -281,20 +284,30 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 		finalizeRecallBudget(response)
 		return response, nil
 	}
-	if len(groups) > 3 {
-		groups = groups[:3]
+
+	// Pruning to the budget drops the evidence with the largest priority
+	// first. Priorities follow each match's rank across all sessions: a
+	// match's framing goes before the match itself, the weakest match's
+	// evidence goes first, and session tails go before any match.
+	matchOrder := make(map[int]int)
+	var ranks []int
+	for _, group := range groups {
+		for _, match := range group.matches {
+			ranks = append(ranks, match.rank)
+		}
 	}
+	sort.Ints(ranks)
+	for order, rank := range ranks {
+		matchOrder[rank] = order
+	}
+	tailPriority := 2 * len(ranks)
 
 	priorities := make(map[evidenceKey]evidencePriority)
 	for i, group := range groups {
 		recallSession := buildRecallSession(group, i)
 		response.Sessions = append(response.Sessions, recallSession)
-		for matchIndex, match := range group.matches {
-			priority := 1
-			if matchIndex == 0 {
-				priority = 0
-			}
-			addRecallTurn(&response.Sessions[i], group.session, match.result.TurnIndex, "match", match.rank, priority, i, priorities, opts.MaxBytes, recallBothFields)
+		for _, match := range group.matches {
+			addRecallTurn(&response.Sessions[i], group.session, match.result.TurnIndex, "match", match.rank, 2*matchOrder[match.rank], i, priorities, opts.MaxBytes, recallBothFields)
 		}
 		turns := group.session.Turns
 		for _, match := range group.matches {
@@ -308,15 +321,16 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 			// prompt, so the subject of a match is often only in the opening
 			// prompt and its outcome only in the closing message.
 			start, end := exchangeBounds(turns, position)
-			addRecallTurn(&response.Sessions[i], group.session, turns[start].Index, "exchange_start", 0, 2, i, priorities, opts.MaxBytes, recallUserField)
-			addRecallTurn(&response.Sessions[i], group.session, turns[end].Index, "exchange_end", 0, 2, i, priorities, opts.MaxBytes, recallAssistantField)
+			framing := 2*matchOrder[match.rank] + 1
+			addRecallTurn(&response.Sessions[i], group.session, turns[start].Index, "exchange_start", 0, framing, i, priorities, opts.MaxBytes, recallUserField)
+			addRecallTurn(&response.Sessions[i], group.session, turns[end].Index, "exchange_end", 0, framing, i, priorities, opts.MaxBytes, recallAssistantField)
 			if end+1 < len(turns) {
-				addRecallTurn(&response.Sessions[i], group.session, turns[end+1].Index, "next_prompt", 0, 2, i, priorities, opts.MaxBytes, recallUserField)
+				addRecallTurn(&response.Sessions[i], group.session, turns[end+1].Index, "next_prompt", 0, framing, i, priorities, opts.MaxBytes, recallUserField)
 			}
 		}
 		completed := completedTurnIndexes(turns, 2)
 		for _, turnIndex := range completed {
-			addRecallTurn(&response.Sessions[i], group.session, turnIndex, "tail", 0, 3, i, priorities, opts.MaxBytes, recallBothFields)
+			addRecallTurn(&response.Sessions[i], group.session, turnIndex, "tail", 0, tailPriority, i, priorities, opts.MaxBytes, recallBothFields)
 		}
 	}
 
@@ -473,7 +487,11 @@ func (s *RecallService) groupRecallResults(ctx context.Context, results []Search
 	seenTurns := make(map[string]struct{})
 	blockedSessions := make(map[string]struct{})
 	inconsistent := false
+	matched := 0
 	for i, result := range results {
+		if matched >= recallMaxMatches {
+			break
+		}
 		if _, blocked := blockedSessions[result.SessionID]; blocked {
 			continue
 		}
@@ -500,14 +518,13 @@ func (s *RecallService) groupRecallResults(ctx context.Context, results []Search
 		if position < 0 || group.session.Turns[position].UserContent != result.UserContent || group.session.Turns[position].AssistContent != result.AssistContent {
 			inconsistent = true
 			blockedSessions[result.SessionID] = struct{}{}
+			matched -= len(group.matches)
 			delete(bySession, result.SessionID)
-			continue
-		}
-		if len(group.matches) >= 3 {
 			continue
 		}
 		rank := i + 1
 		group.matches = append(group.matches, rankedRecallTurn{result: result, rank: rank})
+		matched++
 		group.score += 1.0 / (60.0 + float64(rank))
 	}
 
