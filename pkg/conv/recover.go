@@ -285,10 +285,11 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 		return response, nil
 	}
 
-	// Pruning to the budget drops the evidence with the largest priority
-	// first. Priorities follow each match's rank across all sessions: a
-	// match's framing goes before the match itself, the weakest match's
-	// evidence goes first, and session tails go before any match.
+	// Pruning to the budget drops session tails first, then shortens long
+	// fields, and only then drops the evidence with the largest priority.
+	// Priorities follow each match's rank across all sessions: a match's
+	// framing goes before the match itself, and the weakest match's evidence
+	// goes first.
 	matchOrder := make(map[int]int)
 	var ranks []int
 	for _, group := range groups {
@@ -699,6 +700,12 @@ func pruneRecallToBudget(response *RecallResponse, priorities map[evidenceKey]ev
 		if sessionIndex < 0 {
 			break
 		}
+		// Session tails go whole and first. Otherwise shorten long fields
+		// before dropping a match or its framing: a match whose field keeps
+		// its opening is more useful than no match.
+		if !isRecallTail(response.Sessions[sessionIndex].Evidence[evidenceIndex]) && shrinkLongestRecallField(response) {
+			continue
+		}
 		if totalRecallEvidence(response) == 1 {
 			evidence := &response.Sessions[sessionIndex].Evidence[evidenceIndex]
 			oldSize := len(evidence.User) + len(evidence.Assistant)
@@ -722,6 +729,43 @@ func pruneRecallToBudget(response *RecallResponse, priorities map[evidenceKey]ev
 		removeEmptyRecallSessions(response)
 	}
 	finalizeRecallBudget(response)
+}
+
+// recallFieldFloor is the shortest a field is cut to before evidence is
+// dropped. Middle truncation keeps about half of it from the start, which
+// holds the opening of the message.
+const recallFieldFloor = 1024
+
+func isRecallTail(evidence RecallEvidence) bool {
+	for _, reason := range evidence.Reasons {
+		if reason != "tail" {
+			return false
+		}
+	}
+	return true
+}
+
+// shrinkLongestRecallField halves the longest evidence field above
+// recallFieldFloor, down to the floor, and reports whether it found one.
+func shrinkLongestRecallField(response *RecallResponse) bool {
+	var longest *string
+	var owner *RecallEvidence
+	for si := range response.Sessions {
+		for ei := range response.Sessions[si].Evidence {
+			evidence := &response.Sessions[si].Evidence[ei]
+			for _, field := range []*string{&evidence.User, &evidence.Assistant} {
+				if len(*field) > recallFieldFloor && (longest == nil || len(*field) > len(*longest)) {
+					longest, owner = field, evidence
+				}
+			}
+		}
+	}
+	if longest == nil {
+		return false
+	}
+	*longest, _ = truncateMiddleBytes(*longest, max(recallFieldFloor, len(*longest)/2))
+	owner.Truncated = true
+	return true
 }
 
 func worstRecallEvidence(response *RecallResponse, priorities map[evidenceKey]evidencePriority) (int, int) {

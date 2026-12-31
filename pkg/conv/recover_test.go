@@ -459,26 +459,28 @@ func TestRecallKeepsTopMatchesAcrossSessionsAndPrunesWeakestFirst(t *testing.T) 
 		session string
 		turn    int
 	}{{"A", 0}, {"B", 0}, {"A", 2}, {"C", 0}, {"A", 4}, {"D", 0}, {"A", 6}, {"E", 0}, {"A", 8}, {"F", 0}}
-	text := strings.Repeat("payment retry backoff detail ", 20)
-	sessions := map[string]*Session{}
-	var results []SearchResult
-	for _, o := range order {
-		session := sessions[o.session]
-		if session == nil {
-			session = &Session{ID: o.session, Agent: AgentCodexCLI, ProjectPath: "/repo", StartedAt: time.Now()}
-			sessions[o.session] = session
+	newService := func(text string) *RecallService {
+		sessions := map[string]*Session{}
+		var results []SearchResult
+		for _, o := range order {
+			session := sessions[o.session]
+			if session == nil {
+				session = &Session{ID: o.session, Agent: AgentCodexCLI, ProjectPath: "/repo", StartedAt: time.Now()}
+				sessions[o.session] = session
+			}
+			if n := len(session.Turns); n > 0 {
+				session.Turns = append(session.Turns, Turn{Index: session.Turns[n-1].Index + 1, UserContent: "unrelated", AssistContent: "unrelated"})
+			}
+			user := fmt.Sprintf("%s question %d %s", o.session, o.turn, text)
+			session.Turns = append(session.Turns, Turn{Index: o.turn, UserContent: user, AssistContent: o.session + " answer " + text})
+			results = append(results, SearchResult{TurnID: fmt.Sprintf("%s:%d", o.session, o.turn), SessionID: o.session, TurnIndex: o.turn, UserContent: user, AssistContent: o.session + " answer " + text})
 		}
-		if n := len(session.Turns); n > 0 {
-			session.Turns = append(session.Turns, Turn{Index: session.Turns[n-1].Index + 1, UserContent: "unrelated", AssistContent: "unrelated"})
+		return &RecallService{
+			turns:    &fakeRecallRetriever{results: results},
+			sessions: &fakeRecallReader{stats: IndexStats{TotalSessions: len(sessions)}, sessions: sessions},
 		}
-		user := fmt.Sprintf("%s question %d %s", o.session, o.turn, text)
-		session.Turns = append(session.Turns, Turn{Index: o.turn, UserContent: user, AssistContent: text})
-		results = append(results, SearchResult{TurnID: fmt.Sprintf("%s:%d", o.session, o.turn), SessionID: o.session, TurnIndex: o.turn, UserContent: user, AssistContent: text})
 	}
-	service := &RecallService{
-		turns:    &fakeRecallRetriever{results: results},
-		sessions: &fakeRecallReader{stats: IndexStats{TotalSessions: len(sessions)}, sessions: sessions},
-	}
+	service := newService(strings.Repeat("payment retry backoff detail ", 20))
 	matchedRanks := func(response *RecallResponse) map[int]string {
 		ranks := map[int]string{}
 		for _, session := range response.Sessions {
@@ -516,6 +518,32 @@ func TestRecallKeepsTopMatchesAcrossSessionsAndPrunesWeakestFirst(t *testing.T) 
 	for rank := 1; rank <= len(ranks); rank++ {
 		if _, ok := ranks[rank]; !ok {
 			t.Fatalf("matched ranks under a 4 KiB budget = %v, want the best-ranked matches kept", ranks)
+		}
+	}
+
+	// With long turns the default budget cannot hold every field whole, so
+	// recall shortens fields instead of dropping matches, and each shortened
+	// field still opens with the start of its message.
+	long := strings.Repeat("payment retry backoff detail ", 150)
+	response, err = newService(long).Recall(context.Background(), "payment retry", RecallOptions{CurrentDir: "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ranks = matchedRanks(response); len(ranks) != recallMaxMatches {
+		t.Fatalf("matched ranks with long turns = %v, want all %d kept", ranks, recallMaxMatches)
+	}
+	if response.Budget.UsedBytes > DefaultRecallMaxBytes {
+		t.Fatalf("used %d bytes, budget %d", response.Budget.UsedBytes, DefaultRecallMaxBytes)
+	}
+	for _, session := range response.Sessions {
+		for _, evidence := range session.Evidence {
+			if evidence.MatchRank == 0 {
+				continue
+			}
+			opening := session.SessionID + " answer " + long[:300]
+			if !strings.HasPrefix(evidence.Assistant, opening) {
+				t.Fatalf("rank %d assistant field lost its opening: %.80q", evidence.MatchRank, evidence.Assistant)
+			}
 		}
 	}
 }
