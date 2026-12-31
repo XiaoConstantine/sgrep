@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/XiaoConstantine/sgrep/pkg/rerank"
 )
 
 const (
@@ -110,15 +113,34 @@ type recallSnapshot interface {
 	RefreshVectorSnapshot(context.Context) error
 }
 
+// RecallReranker scores documents against a query with a cross-encoder.
+type RecallReranker interface {
+	Rerank(ctx context.Context, query string, documents []string) ([]rerank.RerankResult, error)
+}
+
+const (
+	// recallRerankCandidates is how many retrieved turns the reranker reorders.
+	recallRerankCandidates = 30
+	// recallRerankDocBytes bounds each reranked document; cross-encoder cost
+	// grows with document length.
+	recallRerankDocBytes = 1024
+	// recallRerankPromptBytes bounds the opening prompt prepended to a turn
+	// without its own prompt.
+	recallRerankPromptBytes = 256
+)
+
 // RecallService assembles cited, query-aware context from prior conversations.
 type RecallService struct {
 	turns    recallTurnRetriever
 	sessions recallSessionReader
 	snapshot recallSnapshot
+	reranker RecallReranker
 }
 
-func NewRecallService(store *Store, searcher *Searcher) *RecallService {
-	return &RecallService{turns: searcher, sessions: store, snapshot: store}
+// NewRecallService returns a recall service. reranker may be nil, in which
+// case results keep their retrieval order.
+func NewRecallService(store *Store, searcher *Searcher, reranker RecallReranker) *RecallService {
+	return &RecallService{turns: searcher, sessions: store, snapshot: store, reranker: reranker}
 }
 
 type recallSessionGroup struct {
@@ -210,6 +232,7 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 		response.RetrievalMode = "lexical_fallback"
 		response.Warnings = append(response.Warnings, RecallWarning{Code: "semantic_fallback", Message: "semantic retrieval failed; results use lexical matching only"})
 	}
+	results = s.rerankResults(ctx, query, results, response)
 	groups, inconsistent := s.groupRecallResults(ctx, results, projectRoots)
 	if s.snapshot != nil {
 		currentGeneration, generationErr := s.snapshot.ConversationGeneration(ctx)
@@ -233,6 +256,7 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 		}
 		results, err = s.turns.RetrieveTurns(ctx, query, searchOpts)
 		if err == nil {
+			results = s.rerankResults(ctx, query, results, response)
 			groups, inconsistent = s.groupRecallResults(ctx, results, projectRoots)
 		}
 		if s.snapshot != nil && err == nil {
@@ -329,6 +353,76 @@ func newRecallResponse(query string, maxBytes int) *RecallResponse {
 		Sessions:      make([]RecallSession, 0),
 		Warnings:      make([]RecallWarning, 0),
 	}
+}
+
+// rerankResults reorders the top retrieved turns with the reranker. Each turn
+// is scored with its exchange's opening prompt when it has no prompt of its
+// own, since that prompt often names the subject a question asks about. If
+// reranking fails, results keep their retrieval order and a warning says so.
+func (s *RecallService) rerankResults(ctx context.Context, query string, results []SearchResult, response *RecallResponse) []SearchResult {
+	if s.reranker == nil || len(results) < 2 {
+		return results
+	}
+	n := min(len(results), recallRerankCandidates)
+	sessions := make(map[string]*Session)
+	documents := make([]string, n)
+	for i, result := range results[:n] {
+		text := strings.TrimSpace(result.UserContent + "\n" + result.AssistContent)
+		if strings.TrimSpace(result.UserContent) == "" {
+			if prompt := s.openingPrompt(ctx, result, sessions); prompt != "" {
+				prompt, _ = truncateMiddleBytes(prompt, recallRerankPromptBytes)
+				text = prompt + "\n" + text
+			}
+		}
+		documents[i], _ = truncateMiddleBytes(text, recallRerankDocBytes)
+	}
+	scored, err := s.reranker.Rerank(ctx, query, documents)
+	if err != nil || len(scored) == 0 {
+		for _, warning := range response.Warnings {
+			if warning.Code == "rerank_unavailable" {
+				return results
+			}
+		}
+		response.Warnings = append(response.Warnings, RecallWarning{Code: "rerank_unavailable", Message: "reranking failed; results use retrieval order"})
+		return results
+	}
+	scores := make([]float64, n)
+	for i := range scores {
+		scores[i] = math.Inf(-1)
+	}
+	for _, result := range scored {
+		if result.Index >= 0 && result.Index < n {
+			scores[result.Index] = result.Score
+		}
+	}
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return scores[order[a]] > scores[order[b]] })
+	reranked := make([]SearchResult, 0, len(results))
+	for _, i := range order {
+		reranked = append(reranked, results[i])
+	}
+	return append(reranked, results[n:]...)
+}
+
+// openingPrompt returns the prompt that opened the exchange holding result.
+func (s *RecallService) openingPrompt(ctx context.Context, result SearchResult, sessions map[string]*Session) string {
+	session, ok := sessions[result.SessionID]
+	if !ok {
+		session, _ = s.sessions.GetSession(ctx, result.SessionID)
+		sessions[result.SessionID] = session
+	}
+	if session == nil {
+		return ""
+	}
+	position := turnPosition(session.Turns, result.TurnIndex)
+	if position < 0 {
+		return ""
+	}
+	start, _ := exchangeBounds(session.Turns, position)
+	return strings.TrimSpace(session.Turns[start].UserContent)
 }
 
 // recallProjectRoots resolves dir (default: the working directory) to the

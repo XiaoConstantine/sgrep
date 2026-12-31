@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -14,6 +15,7 @@ import (
 	"github.com/XiaoConstantine/sgrep/pkg/conv"
 	"github.com/XiaoConstantine/sgrep/pkg/conv/parser"
 	"github.com/XiaoConstantine/sgrep/pkg/embed"
+	"github.com/XiaoConstantine/sgrep/pkg/rerank"
 	"github.com/spf13/cobra"
 )
 
@@ -64,6 +66,7 @@ var (
 	// Conv recall flags
 	convRecallMaxBytes int
 	convRecallCWD      string
+	convRecallRerank   bool
 )
 
 // Register parsers once at initialization
@@ -189,6 +192,7 @@ var convStatusCmd = &cobra.Command{
 func init() {
 	// Recall flags
 	convRecallCmd.Flags().IntVar(&convRecallMaxBytes, "max-bytes", conv.DefaultRecallMaxBytes, "Maximum serialized JSON response size")
+	convRecallCmd.Flags().BoolVar(&convRecallRerank, "rerank", false, "Rerank retrieved turns with the cross-encoder (requires sgrep setup --with-rerank)")
 	convRecallCmd.Flags().StringVar(&convRecallCWD, "cwd", "", "Project directory to recall from; results are limited to its repository root (default: working directory)")
 
 	// View flags
@@ -343,8 +347,12 @@ func runConvRecall(cmd *cobra.Command, args []string) error {
 	}
 	defer func() { _ = store.Close() }()
 
+	var reranker conv.RecallReranker
+	if convRecallRerank {
+		reranker = newRecallReranker()
+	}
 	searcher := conv.NewSearcher(store, embed.New())
-	service := conv.NewRecallService(store, searcher)
+	service := conv.NewRecallService(store, searcher, reranker)
 	response, err := service.Recall(ctx, query, conv.RecallOptions{
 		MaxBytes:   convRecallMaxBytes,
 		CurrentDir: convRecallCWD,
@@ -353,6 +361,26 @@ func runConvRecall(cmd *cobra.Command, args []string) error {
 		response = newCLIRecallResponse(query, conv.RecallInternalError, convRecallMaxBytes, "internal_error", "conversation recall failed unexpectedly")
 	}
 	return encodeRecallResponse(cmd, response)
+}
+
+// newRecallReranker returns the cross-encoder, or a reranker that always
+// fails when the model is missing, so recall reports rerank_unavailable in
+// its JSON instead of failing.
+func newRecallReranker() conv.RecallReranker {
+	if !rerank.RerankerAvailable() {
+		return unavailableReranker{errors.New("reranker model not found; run sgrep setup --with-rerank")}
+	}
+	reranker, err := rerank.New()
+	if err != nil {
+		return unavailableReranker{err}
+	}
+	return reranker
+}
+
+type unavailableReranker struct{ err error }
+
+func (u unavailableReranker) Rerank(context.Context, string, []string) ([]rerank.RerankResult, error) {
+	return nil, u.err
 }
 
 func newCLIRecallResponse(query string, status conv.RecallStatus, maxBytes int, code, message string) *conv.RecallResponse {

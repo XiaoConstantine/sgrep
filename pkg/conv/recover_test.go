@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XiaoConstantine/sgrep/pkg/rerank"
 )
 
 type fakeRecallRetriever struct {
@@ -370,4 +372,80 @@ func containsString(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+type fakeRecallReranker struct {
+	documents []string
+	scores    map[int]float64
+	err       error
+}
+
+func (f *fakeRecallReranker) Rerank(_ context.Context, _ string, documents []string) ([]rerank.RerankResult, error) {
+	f.documents = documents
+	if f.err != nil {
+		return nil, f.err
+	}
+	results := make([]rerank.RerankResult, 0, len(documents))
+	for i := range documents {
+		results = append(results, rerank.RerankResult{Index: i, Score: f.scores[i]})
+	}
+	return results, nil
+}
+
+func TestRecallRerankOrdersMatchesAndFallsBackOnFailure(t *testing.T) {
+	session := &Session{
+		ID: "session", Agent: AgentCodexCLI, ProjectPath: "/repo", StartedAt: time.Now(),
+		Turns: []Turn{
+			{Index: 0, UserContent: "how do indexer retries work?", AssistContent: "looking"},
+			{Index: 1, AssistContent: "retries use exponential backoff"},
+			{Index: 2, UserContent: "unrelated question", AssistContent: "other answer"},
+		},
+	}
+	retrieved := []SearchResult{
+		{TurnID: "session:2", SessionID: "session", TurnIndex: 2, UserContent: "unrelated question", AssistContent: "other answer"},
+		{TurnID: "session:1", SessionID: "session", TurnIndex: 1, AssistContent: "retries use exponential backoff"},
+	}
+	firstMatch := func(response *RecallResponse) int {
+		for _, evidence := range response.Sessions[0].Evidence {
+			if evidence.MatchRank == 1 {
+				return evidence.TurnIndex
+			}
+		}
+		t.Fatalf("no evidence with match rank 1: %+v", response.Sessions)
+		return -1
+	}
+	newService := func(reranker RecallReranker) *RecallService {
+		return &RecallService{
+			turns:    &fakeRecallRetriever{results: retrieved},
+			sessions: &fakeRecallReader{stats: IndexStats{TotalSessions: 1}, sessions: map[string]*Session{"session": session}},
+			reranker: reranker,
+		}
+	}
+
+	reranker := &fakeRecallReranker{scores: map[int]float64{0: 0.1, 1: 0.9}}
+	response, err := newService(reranker).Recall(context.Background(), "how are retries spaced?", RecallOptions{CurrentDir: "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := firstMatch(response); got != 1 {
+		t.Fatalf("first match = turn %d, want turn 1 ranked first by the reranker", got)
+	}
+	if len(reranker.documents) != 2 || !strings.HasPrefix(reranker.documents[1], "how do indexer retries work?") {
+		t.Fatalf("reranked documents = %q, want turn 1 scored with its exchange's opening prompt", reranker.documents)
+	}
+
+	response, err = newService(&fakeRecallReranker{err: errors.New("server down")}).Recall(context.Background(), "how are retries spaced?", RecallOptions{CurrentDir: "/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := firstMatch(response); got != 2 {
+		t.Fatalf("first match = turn %d, want retrieval order when reranking fails", got)
+	}
+	var warned bool
+	for _, warning := range response.Warnings {
+		warned = warned || warning.Code == "rerank_unavailable"
+	}
+	if !warned {
+		t.Fatalf("warnings = %+v, want rerank_unavailable", response.Warnings)
+	}
 }
