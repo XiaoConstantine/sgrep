@@ -135,6 +135,12 @@ func (idx *Indexer) RebuildTQVectorStore(ctx context.Context) (int, error) {
 	return idx.store.RebuildTQVectorStore(ctx)
 }
 
+// RefreshRecallIndex brings the recall index up to date with the stored turns.
+// Recall uses it only while it matches them, so call it after indexing.
+func (idx *Indexer) RefreshRecallIndex(ctx context.Context) (int, error) {
+	return idx.store.RefreshRecallIndex(ctx)
+}
+
 func sessionContentHash(session *Session) (string, error) {
 	data, err := json.Marshal(session)
 	if err != nil {

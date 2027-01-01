@@ -797,6 +797,13 @@ func TestStore_OpenReaderDropsSidecarChangedByAnotherProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = reader.Close() }()
+	// A read-only store leaves the sidecar to its first vector search.
+	if reader.tq != nil {
+		t.Fatal("reader loaded the sidecar before a vector search")
+	}
+	if _, err := reader.VectorSearch(ctx, first, 2, 0); err != nil {
+		t.Fatal(err)
+	}
 	if reader.tq == nil {
 		t.Fatal("reader did not load initial sidecar")
 	}

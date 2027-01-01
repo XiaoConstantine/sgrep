@@ -67,6 +67,7 @@ var (
 	convRecallMaxBytes int
 	convRecallCWD      string
 	convRecallRerank   bool
+	convRecallSemantic bool
 )
 
 // Register parsers once at initialization
@@ -192,6 +193,7 @@ var convStatusCmd = &cobra.Command{
 func init() {
 	// Recall flags
 	convRecallCmd.Flags().IntVar(&convRecallMaxBytes, "max-bytes", conv.DefaultRecallMaxBytes, "Maximum serialized JSON response size")
+	convRecallCmd.Flags().BoolVar(&convRecallSemantic, "semantic", false, "Add embedding similarity to the ranking (embeds the query; without it recall runs no model)")
 	convRecallCmd.Flags().BoolVar(&convRecallRerank, "rerank", false, "Rerank retrieved turns with the cross-encoder (requires sgrep setup --with-rerank)")
 	convRecallCmd.Flags().StringVar(&convRecallCWD, "cwd", "", "Project directory to recall from; results are limited to its repository root (default: working directory)")
 
@@ -356,6 +358,7 @@ func runConvRecall(cmd *cobra.Command, args []string) error {
 	response, err := service.Recall(ctx, query, conv.RecallOptions{
 		MaxBytes:   convRecallMaxBytes,
 		CurrentDir: convRecallCWD,
+		Semantic:   convRecallSemantic,
 	})
 	if err != nil {
 		response = newCLIRecallResponse(query, conv.RecallInternalError, convRecallMaxBytes, "internal_error", "conversation recall failed unexpectedly")
@@ -689,6 +692,11 @@ func runConvIndex(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("refresh compact TQ-MSE conversation vectors: %w", err)
 	}
 	fmt.Printf("Refreshed compact TQ-MSE conversation vectors (%d turns)\n", vecCount)
+	recallCount, err := indexer.RefreshRecallIndex(ctx)
+	if err != nil {
+		return fmt.Errorf("refresh conversation recall index: %w", err)
+	}
+	fmt.Printf("Refreshed conversation recall index (%d turns)\n", recallCount)
 	fmt.Printf("\nTotal: %d sessions, %d turns indexed\n", totalSessions, totalTurns)
 	return nil
 }

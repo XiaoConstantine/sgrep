@@ -181,6 +181,9 @@ func indexConversationsOnce(ctx context.Context, indexer *conv.Indexer, parsers 
 	if err != nil {
 		return fmt.Errorf("refresh compact TQ-MSE conversation vectors: %w", err)
 	}
+	if _, err := indexer.RefreshRecallIndex(ctx); err != nil {
+		return fmt.Errorf("refresh conversation recall index: %w", err)
+	}
 	if verbose {
 		fmt.Printf("Refreshed compact TQ-MSE conversation vectors (%d turns)\n", vecCount)
 		fmt.Printf("Initial index complete: %d sessions, %d turns\n", totalSessions, totalTurns)
@@ -239,6 +242,9 @@ func processConvJobs(ctx context.Context, indexer *conv.Indexer, pending map[str
 		}
 		if verbose {
 			fmt.Printf("Refreshed compact TQ-MSE conversation vectors (%d turns)\n", vecCount)
+		}
+		if _, err := indexer.RefreshRecallIndex(ctx); err != nil && verbose {
+			fmt.Fprintf(os.Stderr, "Warning: refresh conversation recall index failed: %v\n", err)
 		}
 	}
 }

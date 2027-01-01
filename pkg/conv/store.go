@@ -46,8 +46,15 @@ type Store struct {
 	tqMu           sync.RWMutex
 	tq             *storepkg.TQVectorStore
 	tqGeneration   int64
+	tqLoadMu       sync.Mutex
+	tqDeferred     bool   // a read-only store loads the sidecar on its first vector search
 	afterTQPublish func() // test hook after rename and before metadata certification
 	afterTQScore   func() // test hook after TQ scoring and before SQL hydration
+
+	// Recall index file, mapped on first use; see recall_index.go.
+	recallPath string
+	recallMu   sync.RWMutex
+	recall     *recallIndex
 }
 
 type tqVectorMetadata struct {
@@ -138,6 +145,14 @@ func OpenStoreReadOnly(dbPath string) (*Store, error) {
 		_ = store.Close()
 		return nil, err
 	}
+	// Validating the sidecar counts every stored embedding, which takes longer
+	// than a recall that reads no vectors, so the first vector search loads
+	// it. A forced backend keeps its strict check here; without one, loading
+	// reports no error and searches use SQL vectors when the sidecar is unfit.
+	if conversationVectorBackend() != "tqmse" {
+		store.tqDeferred = true
+		return store, nil
+	}
 	if err := store.loadTQIfAvailable(context.Background()); err != nil {
 		_ = store.Close()
 		return nil, err
@@ -171,6 +186,8 @@ func openStore(dbPath string, dims int, existingOnly bool) (*Store, error) {
 		dbPath: dbPath,
 		dims:   dims,
 		tqPath: filepath.Join(filepath.Dir(dbPath), convTQVectorFileName),
+
+		recallPath: filepath.Join(filepath.Dir(dbPath), convRecallIndexFileName),
 	}, nil
 }
 
@@ -241,6 +258,14 @@ func (s *Store) Close() error {
 	if tq != nil {
 		err = tq.Close()
 	}
+	s.recallMu.Lock()
+	if s.recall != nil {
+		if closeErr := s.recall.close(); err == nil {
+			err = closeErr
+		}
+		s.recall = nil
+	}
+	s.recallMu.Unlock()
 	if closeErr := s.db.Close(); err == nil {
 		err = closeErr
 	}
@@ -264,6 +289,9 @@ func (s *Store) ConversationGeneration(ctx context.Context) (int64, error) {
 // RefreshVectorSnapshot revalidates the optional TQ-MSE sidecar. If indexing
 // changed without rebuilding it yet, subsequent searches safely use SQL vectors.
 func (s *Store) RefreshVectorSnapshot(ctx context.Context) error {
+	s.tqLoadMu.Lock()
+	s.tqDeferred = false
+	s.tqLoadMu.Unlock()
 	s.tqMu.Lock()
 	if err := s.closeTQLocked(); err != nil {
 		s.tqMu.Unlock()
@@ -1175,18 +1203,18 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// GetSession retrieves a session by ID.
-func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, agent, agent_version, source_path, project_path, project_name,
-		       git_branch, git_commit, started_at, ended_at, total_turns, total_tokens
-		FROM conv_sessions WHERE id = ?
-	`, sessionID)
+// sessionColumns are the conv_sessions columns scanSession reads. Text comes
+// as BLOBs for the reason given at turnContentColumns.
+const sessionColumns = `CAST(id AS BLOB), CAST(agent AS BLOB), CAST(agent_version AS BLOB),
+	CAST(source_path AS BLOB), CAST(project_path AS BLOB), CAST(project_name AS BLOB),
+	CAST(git_branch AS BLOB), CAST(git_commit AS BLOB), started_at, ended_at, total_turns, total_tokens`
 
+// scanSession reads one row of sessionColumns into a session without turns.
+func scanSession(scan func(dest ...any) error) (*Session, error) {
 	var session Session
 	var endedAt sql.NullTime
 	var totalTurns int // Scanned but not stored; we use len(session.Turns) instead
-	err := row.Scan(
+	err := scan(
 		&session.ID, &session.Agent, &session.AgentVersion, &session.SourcePath,
 		&session.ProjectPath, &session.ProjectName, &session.GitBranch, &session.GitCommit,
 		&session.StartedAt, &endedAt, &totalTurns, &session.TotalTokens,
@@ -1198,6 +1226,15 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, err
 		session.EndedAt = endedAt.Time
 	}
 	session.Agent = NormalizeAgentType(session.Agent)
+	return &session, nil
+}
+
+// GetSession retrieves a session by ID.
+func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, error) {
+	session, err := scanSession(s.db.QueryRowContext(ctx, `SELECT `+sessionColumns+` FROM conv_sessions WHERE id = ?`, sessionID).Scan)
+	if err != nil {
+		return nil, err
+	}
 
 	// Get turns
 	rows, err := s.db.QueryContext(ctx, `
@@ -1237,7 +1274,7 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, err
 		session.Turns = append(session.Turns, turn)
 	}
 
-	return &session, rows.Err()
+	return session, rows.Err()
 }
 
 // SearchResult represents a raw search result from the store.
@@ -1310,6 +1347,15 @@ func (s *Store) VectorSearch(ctx context.Context, embedding []float32, limit int
 }
 
 func (s *Store) ensureCurrentTQ(ctx context.Context) (bool, error) {
+	s.tqLoadMu.Lock()
+	if s.tqDeferred {
+		s.tqDeferred = false
+		if err := s.loadTQIfAvailable(ctx); err != nil {
+			s.tqLoadMu.Unlock()
+			return true, err
+		}
+	}
+	s.tqLoadMu.Unlock()
 	s.tqMu.RLock()
 	available := s.tq != nil
 	loadedGeneration := s.tqGeneration
@@ -1399,6 +1445,13 @@ func (s *Store) finishTQSearch(ctx context.Context, generation int64, results []
 	return nil, false, nil
 }
 
+// turnContentColumns selects a turn's prompt and assistant message as BLOBs,
+// which scan into strings. The libSQL driver tries to parse every TEXT value
+// as a timestamp in ten layouts and copies the value for each failure, which
+// costs more than the query itself for long messages; it returns BLOBs as
+// they are.
+const turnContentColumns = `CAST(user_content AS BLOB), CAST(assistant_content AS BLOB)`
+
 func (s *Store) loadSearchResultsByTurnID(ctx context.Context, ids []string) (map[string]SearchResult, error) {
 	results := make(map[string]SearchResult, len(ids))
 	const batchSize = 500
@@ -1415,7 +1468,7 @@ func (s *Store) loadSearchResultsByTurnID(ctx context.Context, ids []string) (ma
 			args[i] = id
 		}
 		rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
-			SELECT id, session_id, turn_index, user_content, assistant_content
+			SELECT CAST(id AS BLOB), CAST(session_id AS BLOB), turn_index, `+turnContentColumns+`
 			FROM conv_turns
 			WHERE id IN (%s)
 		`, strings.Join(placeholders, ",")), args...)

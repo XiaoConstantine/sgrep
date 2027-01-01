@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -41,6 +43,9 @@ const (
 type RecallOptions struct {
 	MaxBytes   int
 	CurrentDir string
+	// Semantic adds embedding similarity to the ranking. It costs one query
+	// embedding; without it recall runs no model.
+	Semantic bool
 }
 
 type RecallBudget struct {
@@ -103,9 +108,21 @@ type recallTurnRetriever interface {
 	RetrieveTurns(context.Context, string, SearchOptions) ([]SearchResult, error)
 }
 
+// recallExchangeRetriever ranks with the recall index. A retriever without it,
+// or a store whose index is not built, leaves recall on RetrieveTurns.
+type recallExchangeRetriever interface {
+	RetrieveExchanges(ctx context.Context, query string, projectRoots []string, limit int, semantic bool) ([]SearchResult, bool, error)
+}
+
 type recallSessionReader interface {
 	GetSession(context.Context, string) (*Session, error)
 	GetStats(context.Context) (*IndexStats, error)
+}
+
+// recallExcerptReader reads the sessions of results with only the turns recall
+// shows for them, as Store.RecallExcerpts does.
+type recallExcerptReader interface {
+	RecallExcerpts(ctx context.Context, results []SearchResult) (map[string]*Session, error)
 }
 
 type recallSnapshot interface {
@@ -136,6 +153,7 @@ const (
 type RecallService struct {
 	turns    recallTurnRetriever
 	sessions recallSessionReader
+	excerpts recallExcerptReader
 	snapshot recallSnapshot
 	reranker RecallReranker
 }
@@ -143,7 +161,7 @@ type RecallService struct {
 // NewRecallService returns a recall service. reranker may be nil, in which
 // case results keep their retrieval order.
 func NewRecallService(store *Store, searcher *Searcher, reranker RecallReranker) *RecallService {
-	return &RecallService{turns: searcher, sessions: store, snapshot: store, reranker: reranker}
+	return &RecallService{turns: searcher, sessions: store, excerpts: store, snapshot: store, reranker: reranker}
 }
 
 type recallSessionGroup struct {
@@ -220,23 +238,54 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 	searchOpts.Threshold = 0.35
 	searchOpts.UseHybrid = true
 	searchOpts.ProjectRoots = projectRoots
-	results, searchErr := s.turns.RetrieveTurns(ctx, query, searchOpts)
-	if searchErr != nil {
-		searchOpts.ExactMatch = true
-		searchOpts.UseHybrid = false
-		results, err = s.turns.RetrieveTurns(ctx, query, searchOpts)
-		if err != nil {
-			response.Status = RecallBackendUnavailable
-			response.Warnings = append(response.Warnings, RecallWarning{Code: "retrieval_unavailable", Message: "semantic and lexical conversation retrieval failed"})
-			finalizeRecallBudget(response)
-			return response, nil
+	var results []SearchResult
+	var retrieve func() ([]SearchResult, error)
+	if exchanges, ok := s.turns.(recallExchangeRetriever); ok {
+		// Without a reranker only the returned matches are read; the
+		// reranker reorders more.
+		limit := searchOpts.Limit
+		if s.reranker == nil {
+			limit = recallMaxMatches
 		}
-		response.Status = RecallPartial
-		response.RetrievalMode = "lexical_fallback"
-		response.Warnings = append(response.Warnings, RecallWarning{Code: "semantic_fallback", Message: "semantic retrieval failed; results use lexical matching only"})
+		ranked, semantic, searchErr := exchanges.RetrieveExchanges(ctx, query, projectRoots, limit, opts.Semantic)
+		if searchErr == nil {
+			results = ranked
+			response.RetrievalMode = "contextual"
+			if semantic {
+				response.RetrievalMode = "contextual_hybrid"
+			} else if opts.Semantic {
+				response.Status = RecallPartial
+				response.Warnings = append(response.Warnings, RecallWarning{Code: "semantic_fallback", Message: "embedding the query failed; results use lexical context only"})
+			}
+			retrieve = func() ([]SearchResult, error) {
+				ranked, _, err := exchanges.RetrieveExchanges(ctx, query, projectRoots, limit, semantic)
+				return ranked, err
+			}
+		}
 	}
+	if retrieve == nil {
+		var searchErr error
+		results, searchErr = s.turns.RetrieveTurns(ctx, query, searchOpts)
+		if searchErr != nil {
+			searchOpts.ExactMatch = true
+			searchOpts.UseHybrid = false
+			results, err = s.turns.RetrieveTurns(ctx, query, searchOpts)
+			if err != nil {
+				response.Status = RecallBackendUnavailable
+				response.Warnings = append(response.Warnings, RecallWarning{Code: "retrieval_unavailable", Message: "semantic and lexical conversation retrieval failed"})
+				finalizeRecallBudget(response)
+				return response, nil
+			}
+			response.Status = RecallPartial
+			response.RetrievalMode = "lexical_fallback"
+			response.Warnings = append(response.Warnings, RecallWarning{Code: "semantic_fallback", Message: "semantic retrieval failed; results use lexical matching only"})
+		}
+		retrieve = func() ([]SearchResult, error) { return s.turns.RetrieveTurns(ctx, query, searchOpts) }
+	}
+	// Results of the recall index are framed from excerpts of their sessions.
+	excerpts := response.RetrievalMode != "hybrid" && response.RetrievalMode != "lexical_fallback"
 	results = s.rerankResults(ctx, query, results, response)
-	groups, inconsistent := s.groupRecallResults(ctx, results, projectRoots)
+	groups, inconsistent := s.groupRecallResults(ctx, results, projectRoots, excerpts)
 	if s.snapshot != nil {
 		currentGeneration, generationErr := s.snapshot.ConversationGeneration(ctx)
 		if generationErr != nil {
@@ -257,10 +306,10 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 				return nil, fmt.Errorf("read refreshed conversation index generation: %w", err)
 			}
 		}
-		results, err = s.turns.RetrieveTurns(ctx, query, searchOpts)
+		results, err = retrieve()
 		if err == nil {
 			results = s.rerankResults(ctx, query, results, response)
-			groups, inconsistent = s.groupRecallResults(ctx, results, projectRoots)
+			groups, inconsistent = s.groupRecallResults(ctx, results, projectRoots, excerpts)
 		}
 		if s.snapshot != nil && err == nil {
 			currentGeneration, generationErr := s.snapshot.ConversationGeneration(ctx)
@@ -345,14 +394,18 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 	if response.Budget.Truncated {
 		response.Warnings = append(response.Warnings, RecallWarning{Code: "budget_truncated", Message: "historical evidence was omitted or truncated to fit the response budget"})
 	}
-	if response.RetrievalMode == "lexical_fallback" || response.Budget.Truncated {
+	if response.RetrievalMode == "lexical_fallback" || response.Budget.Truncated || (opts.Semantic && response.RetrievalMode == "contextual") {
+		response.Status = RecallPartial
+	}
+	// Evidence larger than the budget will be cut, which makes the response
+	// partial. Status is serialized inside the bounded document, so set it
+	// before pruning rather than pruning again after changing it.
+	if recallSizeFloor(response) > response.Budget.MaxBytes {
 		response.Status = RecallPartial
 	}
 	pruneRecallToBudget(response, priorities)
-	if response.OmittedEvidence > 0 || response.Budget.Truncated {
+	if (response.OmittedEvidence > 0 || response.Budget.Truncated) && response.Status != RecallPartial {
 		response.Status = RecallPartial
-		// Status is serialized inside the bounded document, so enforce the cap
-		// once more after changing it.
 		pruneRecallToBudget(response, priorities)
 	}
 	return response, nil
@@ -483,7 +536,15 @@ func findRepositoryRoot(dir string) string {
 	}
 }
 
-func (s *RecallService) groupRecallResults(ctx context.Context, results []SearchResult, projectRoots []string) ([]recallSessionGroup, bool) {
+// groupRecallResults groups the best recallMaxMatches results by session and
+// loads their sessions. With excerpts, it loads only the turns recall shows
+// for those results instead of whole sessions; a later result is reached only
+// after an earlier one proved inconsistent, which recall retries anyway.
+func (s *RecallService) groupRecallResults(ctx context.Context, results []SearchResult, projectRoots []string, excerpts bool) ([]recallSessionGroup, bool) {
+	var sessions map[string]*Session
+	if excerpts && s.excerpts != nil {
+		sessions, _ = s.excerpts.RecallExcerpts(ctx, results[:min(len(results), recallMaxMatches)])
+	}
 	bySession := make(map[string]*recallSessionGroup)
 	seenTurns := make(map[string]struct{})
 	blockedSessions := make(map[string]struct{})
@@ -502,9 +563,13 @@ func (s *RecallService) groupRecallResults(ctx context.Context, results []Search
 		seenTurns[result.TurnID] = struct{}{}
 		group := bySession[result.SessionID]
 		if group == nil {
-			session, err := s.sessions.GetSession(ctx, result.SessionID)
-			if err != nil {
-				continue
+			session := sessions[result.SessionID]
+			if session == nil {
+				var err error
+				session, err = s.sessions.GetSession(ctx, result.SessionID)
+				if err != nil {
+					continue
+				}
 			}
 			if !withinProjectRoots(session.ProjectPath, projectRoots) {
 				// Retrieval already filters by project; this guards against a
@@ -686,11 +751,26 @@ func completedTurnIndexes(turns []Turn, limit int) []int {
 }
 
 func pruneRecallToBudget(response *RecallResponse, priorities map[evidenceKey]evidencePriority) {
+	// Evidence is only shortened or removed below, so this order holds.
+	sortRecallEvidence(response)
 	for {
-		sortAndCiteRecall(response)
-		finalizeRecallBudget(response)
-		if response.Budget.UsedBytes <= response.Budget.MaxBytes {
-			break
+		if floor := recallSizeFloor(response); response.Budget.MaxBytes > 0 && floor > response.Budget.MaxBytes {
+			// Measuring the response encodes all of it, which is most of
+			// this loop's cost. While the evidence alone exceeds the budget
+			// the measurement is known, so do what EnforceRecallBudget does
+			// to a response that cannot fit, without encoding it.
+			response.Budget.UsedBytes = floor
+			response.Budget.Truncated = true
+			response.Query, response.CurrentProject = "", ""
+			for i := range response.Warnings {
+				response.Warnings[i].Message, _ = truncateMiddleBytes(response.Warnings[i].Message, 256)
+			}
+		} else {
+			sortAndCiteRecall(response)
+			finalizeRecallBudget(response)
+			if response.Budget.UsedBytes <= response.Budget.MaxBytes {
+				return
+			}
 		}
 		if !response.Budget.Truncated {
 			response.Budget.Truncated = true
@@ -728,7 +808,45 @@ func pruneRecallToBudget(response *RecallResponse, priorities map[evidenceKey]ev
 		response.Budget.Truncated = true
 		removeEmptyRecallSessions(response)
 	}
+	sortAndCiteRecall(response)
 	finalizeRecallBudget(response)
+}
+
+// recallEncodedFloors are the encoded sizes of a response without sessions,
+// of a session without evidence and of evidence without text, each with the
+// shortest values its fields can take. They come from the encoder, so they
+// follow the JSON tags of the types.
+var recallEncodedFloors = sync.OnceValue(func() (floors struct{ response, session, evidence int }) {
+	size := func(value any) int {
+		data, _ := json.Marshal(value)
+		return len(data)
+	}
+	floors.response = size(RecallResponse{
+		Index:    RecallIndex{Ready: true},
+		Budget:   RecallBudget{Truncated: true},
+		Sessions: []RecallSession{},
+		Warnings: []RecallWarning{},
+	})
+	floors.session = size(RecallSession{Evidence: []RecallEvidence{}})
+	floors.evidence = size(RecallEvidence{Reasons: []string{}, Truncated: true, Untrusted: true})
+	return floors
+})
+
+// recallSizeFloor returns a size the encoded response cannot be below: the
+// fixed parts of its sessions and evidence plus the bytes of their longest
+// strings, which never encode shorter than they are.
+func recallSizeFloor(response *RecallResponse) int {
+	floors := recallEncodedFloors()
+	size := floors.response
+	for si := range response.Sessions {
+		session := &response.Sessions[si]
+		size += floors.session + len(session.SessionID)
+		for ei := range session.Evidence {
+			evidence := &session.Evidence[ei]
+			size += floors.evidence + len(evidence.SourceRef) + len(evidence.User) + len(evidence.Assistant) + len(evidence.ContentHash)
+		}
+	}
+	return size
 }
 
 // recallFieldFloor is the shortest a field is cut to before evidence is
@@ -803,12 +921,19 @@ func removeEmptyRecallSessions(response *RecallResponse) {
 	response.Sessions = out
 }
 
-func sortAndCiteRecall(response *RecallResponse) {
-	citation := 1
+// sortRecallEvidence orders each session's evidence by turn.
+func sortRecallEvidence(response *RecallResponse) {
 	for si := range response.Sessions {
 		sort.SliceStable(response.Sessions[si].Evidence, func(i, j int) bool {
 			return response.Sessions[si].Evidence[i].TurnIndex < response.Sessions[si].Evidence[j].TurnIndex
 		})
+	}
+}
+
+func sortAndCiteRecall(response *RecallResponse) {
+	sortRecallEvidence(response)
+	citation := 1
+	for si := range response.Sessions {
 		for ei := range response.Sessions[si].Evidence {
 			response.Sessions[si].Evidence[ei].Citation = fmt.Sprintf("E%d", citation)
 			citation++
@@ -843,17 +968,22 @@ func finalizeRecallBudget(response *RecallResponse) {
 }
 
 func finalizeRecallSize(response *RecallResponse) {
-	for i := 0; i < 8; i++ {
-		data, err := json.Marshal(response)
-		if err != nil {
-			return
-		}
-		used := len(data) + 1
-		if response.Budget.UsedBytes == used {
-			return
-		}
-		response.Budget.UsedBytes = used
+	data, err := json.Marshal(response)
+	if err != nil {
+		return
 	}
+	// The size counts the digits of used_bytes, which it sets. Settle that
+	// by arithmetic instead of encoding the response again for each try.
+	used := response.Budget.UsedBytes
+	rest := len(data) + 1 - len(strconv.Itoa(used))
+	for i := 0; i < 8; i++ {
+		next := rest + len(strconv.Itoa(used))
+		if next == used {
+			break
+		}
+		used = next
+	}
+	response.Budget.UsedBytes = used
 }
 
 func truncateMiddleBytes(value string, maxBytes int) (string, bool) {
