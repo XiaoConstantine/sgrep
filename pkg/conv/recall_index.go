@@ -40,7 +40,7 @@ const (
 	recallIndexMagic        = "SGRECALL"
 	// recallIndexVersion changes when the file layout or the indexed text
 	// changes; readers ignore files of another version.
-	recallIndexVersion = 1
+	recallIndexVersion = 2
 
 	recallLevelTurn     = 0
 	recallLevelExchange = 1
@@ -122,26 +122,86 @@ var recallStopwords = func() map[string]struct{} {
 	return set
 }()
 
-// recallTokens calls emit with each token of text: a run of letters and
-// digits, lowercased. emit must not keep the slice, which is reused.
+// recallUnspaced reports whether r belongs to a script whose words are not
+// the runs between spaces: Chinese, Japanese, Thai, Lao, Khmer and Burmese,
+// which write no spaces between words, and Korean, which attaches particles
+// to them.
+func recallUnspaced(r rune) bool {
+	if r < 0x0E00 {
+		return false
+	}
+	// The long vowel marks of kana are letters of no script.
+	if r == 0x30FC || r == 0xFF70 {
+		return true
+	}
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul,
+		unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar)
+}
+
+// recallTokens calls emit with each token of text, lowercased. A token is a
+// run of letters and digits with the marks that follow them. In a script
+// that recallUnspaced reports, such a run is a phrase or a sentence, which no
+// question repeats. There every two adjacent characters are a token, as in
+// the bigram analyzers search engines use for Chinese and Japanese, and a
+// character with no such neighbor is a token by itself. emit must not keep
+// the slice, which is reused.
 func recallTokens(text string, buf []byte, emit func(token []byte)) []byte {
 	buf = buf[:0]
+	var (
+		pair     [2 * utf8.UTFMax]byte
+		previous rune // the last character of an unspaced script, if a run of them is open
+		paired   bool // previous already ended a pair
+	)
+	// endRun closes a run of an unspaced script.
+	endRun := func() {
+		if previous != 0 && !paired {
+			emit(pair[:utf8.EncodeRune(pair[:], previous)])
+		}
+		previous, paired = 0, false
+	}
 	for i := 0; i < len(text); {
 		c := text[i]
 		if c < utf8.RuneSelf {
 			i++
-			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-				buf = append(buf, c)
-				continue
-			}
 			if c >= 'A' && c <= 'Z' {
-				buf = append(buf, c+'a'-'A')
+				c += 'a' - 'A'
+			}
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				if previous != 0 {
+					endRun()
+				}
+				buf = append(buf, c)
 				continue
 			}
 		} else {
 			r, size := utf8.DecodeRuneInString(text[i:])
 			i += size
-			if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			if recallUnspaced(r) {
+				if len(buf) > 0 {
+					emit(buf)
+					buf = buf[:0]
+				}
+				if previous != 0 {
+					n := utf8.EncodeRune(pair[:], previous)
+					emit(pair[:n+utf8.EncodeRune(pair[n:], r)])
+					paired = true
+				}
+				previous = r
+				continue
+			}
+			if unicode.IsMark(r) {
+				// A mark belongs to the letter before it: the vowel signs of
+				// Indic scripts and the accents of decomposed text.
+				if len(buf) > 0 {
+					buf = utf8.AppendRune(buf, r)
+				}
+				if len(buf) > 0 || previous != 0 {
+					continue
+				}
+			} else if unicode.IsLetter(r) || unicode.IsNumber(r) {
+				if previous != 0 {
+					endRun()
+				}
 				buf = utf8.AppendRune(buf, unicode.ToLower(r))
 				continue
 			}
@@ -150,10 +210,14 @@ func recallTokens(text string, buf []byte, emit func(token []byte)) []byte {
 			emit(buf)
 			buf = buf[:0]
 		}
+		if previous != 0 {
+			endRun()
+		}
 	}
 	if len(buf) > 0 {
 		emit(buf)
 	}
+	endRun()
 	return buf
 }
 

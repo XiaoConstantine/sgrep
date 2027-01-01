@@ -278,3 +278,90 @@ func TestRecallQueryTerms(t *testing.T) {
 		}
 	}
 }
+
+func TestRecallTokens(t *testing.T) {
+	for _, test := range []struct {
+		text string
+		want []string
+	}{
+		{"Retry-After: 30s, HTTP_429", []string{"retry", "after", "30s", "http", "429"}},
+		{"Ação RÁPIDA", []string{"ação", "rápida"}},
+		// A combining mark stays with its letter.
+		{"cafe\u0301 au lait", []string{"cafe\u0301", "au", "lait"}},
+		{"हिन्दी खोज", []string{"हिन्दी", "खोज"}},
+		// Text whose words are not the runs between spaces is indexed by
+		// overlapping pairs of characters.
+		{"数据库迁移", []string{"数据", "据库", "库迁", "迁移"}},
+		{"データベース", []string{"デー", "ータ", "タベ", "ベー", "ース"}},
+		{"검색 엔진", []string{"검색", "엔진"}},
+		// The marks of such a script are characters of it: Thai writes
+		// vowels and tones with them.
+		{"กินข้าว", []string{"กิ", "ิน", "นข", "ข้", "้า", "าว"}},
+		// A mark of no script stays with its character: a decomposed が.
+		{"か\u3099く", []string{"かく"}},
+		// A character with no neighbor of its kind stands alone, and a run
+		// ends where another kind of word starts.
+		{"猫", []string{"猫"}},
+		{"用Python评估模型v2", []string{"用", "python", "评估", "估模", "模型", "v2"}},
+		{"第3章", []string{"第", "3", "章"}},
+		{"", nil},
+		{"—… ¿?", nil},
+	} {
+		var got []string
+		recallTokens(test.text, nil, func(token []byte) { got = append(got, string(token)) })
+		if !slices.Equal(got, test.want) {
+			t.Errorf("tokens of %q = %q, want %q", test.text, got, test.want)
+		}
+	}
+
+	// A question keeps every pair, and drops a character that stands alone
+	// as it drops a single letter.
+	got := recallQueryTerms("数据库迁移 的 v2 为什么失败")
+	want := []string{"数据", "据库", "库迁", "迁移", "v2", "为什", "什么", "么失", "失败"}
+	if !slices.Equal(got, want) {
+		t.Errorf("terms = %q, want %q", got, want)
+	}
+}
+
+func TestRecallFindsTextWrittenWithoutSpaces(t *testing.T) {
+	project := t.TempDir()
+	store := recallTestStore(t,
+		recallTestSession("migration", project,
+			Turn{UserContent: "帮我检查数据库迁移脚本为什么失败", AssistContent: "先看迁移日志，再看外键约束。"},
+			Turn{AssistContent: "迁移脚本在创建索引之前就添加了外键约束，所以失败。"},
+		),
+		recallTestSession("crawler", project,
+			Turn{UserContent: "帮我写一个网页爬虫脚本", AssistContent: "爬虫用异步请求抓取网页，并限制并发数量。"},
+		),
+		recallTestSession("katakana", project,
+			Turn{UserContent: "データベースのマイグレーションが遅い理由を調べて", AssistContent: "インデックスの再構築に時間がかかっています。"},
+		),
+		recallTestSession("mixed", project,
+			Turn{UserContent: "用Python评估模型的召回率", AssistContent: "召回率是命中的问题数除以问题总数。"},
+		),
+	)
+	ctx := context.Background()
+	for _, test := range []struct{ query, session string }{
+		{"数据库迁移为什么失败", "migration"},
+		{"网页爬虫怎么限制并发", "crawler"},
+		{"マイグレーションが遅い", "katakana"},
+		{"python 召回率怎么评估", "mixed"},
+	} {
+		results, err := store.RecallSearch(ctx, test.query, nil, []string{project}, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) == 0 || results[0].SessionID != test.session {
+			t.Errorf("recall of %q returned %+v first, want session %q", test.query, results, test.session)
+		}
+	}
+	// Two sessions hold 脚本, so a match ranks by how much of the question
+	// it holds, not merely by holding some of it.
+	results, err := store.RecallSearch(ctx, "迁移脚本 外键约束", nil, []string{project}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 2 || results[0].SessionID != "migration" || results[1].SessionID != "crawler" || results[0].Score <= results[1].Score {
+		t.Errorf("recall returned %+v, want the session that holds both phrases ahead of the one that shares a word", results)
+	}
+}
