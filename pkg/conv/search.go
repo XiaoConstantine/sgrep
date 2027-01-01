@@ -59,7 +59,7 @@ func (s *Searcher) RetrieveTurns(ctx context.Context, query string, opts SearchO
 
 // RetrieveExchanges returns the best turn of each exchange for recall, ranked
 // by the store's recall index, which needs no model. With semantic, it embeds
-// the query and adds each candidate's similarity to the ranking; the second
+// the query and weighs each candidate by its similarity to it; the second
 // result reports whether that happened, since recall still answers when the
 // embedding backend is down. It returns ErrRecallIndexUnavailable when the
 // index does not match the stored turns.

@@ -58,9 +58,16 @@ const (
 	recallPromptUnits  = 4
 	recallClosingUnits = 4
 	recallMiddleUnits  = 1
-	// recallSemanticWeight scales cosine similarity against lexical scores
-	// normalized to the best candidate.
-	recallSemanticWeight = 4.0
+	// With an embedding of the question, a candidate's lexical score is
+	// multiplied by exp(recallSemanticWeight * cosine similarity). The
+	// embedding so reweighs lexical evidence in proportion to it: the
+	// similarities of one question's candidates lie within about 0.3 of each
+	// other, so the most similar candidate gains about a factor of 2 on the
+	// least similar. A turn thus needs words of the question to rank well,
+	// which matters where the embedding model is poor, as on text in a
+	// language it was not trained on: adding the similarity to a normalized
+	// lexical score instead found fewer answers than no embedding there.
+	recallSemanticWeight = 2.5
 	// recallCandidates is how many turns the lexical ranking hands to the
 	// semantic one. Beyond these, a turn cannot reach recall's few matches.
 	recallCandidates = 200

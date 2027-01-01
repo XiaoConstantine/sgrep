@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -363,5 +364,65 @@ func TestRecallFindsTextWrittenWithoutSpaces(t *testing.T) {
 	}
 	if len(results) != 2 || results[0].SessionID != "migration" || results[1].SessionID != "crawler" || results[0].Score <= results[1].Score {
 		t.Errorf("recall returned %+v, want the session that holds both phrases ahead of the one that shares a word", results)
+	}
+}
+
+func TestRecallReweighsLexicalMatchesByEmbedding(t *testing.T) {
+	project := t.TempDir()
+	// Three sessions match the question equally well by their words.
+	turn := Turn{UserContent: "Why does the nightly export job time out?", AssistContent: "The export job waits on a lock that compaction holds."}
+	store := recallTestStore(t,
+		recallTestSession("alike", project, turn),
+		recallTestSession("unembedded", project, turn),
+		recallTestSession("unlike", project, turn),
+	)
+	ctx := context.Background()
+	question := make([]float32, defaultDims)
+	question[0] = 1
+	orthogonal := make([]float32, defaultDims)
+	orthogonal[1] = 1
+	if err := store.StoreTurnEmbeddingBatch(ctx, []string{"alike:0", "unlike:0"}, [][]float32{question, orthogonal}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RefreshRecallIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	const query = "nightly export job time out"
+	lexical, err := store.RecallSearch(ctx, query, nil, []string{project}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lexical) != 3 {
+		t.Fatalf("lexical recall returned %d results, want 3", len(lexical))
+	}
+	scores := make(map[string]float64)
+	for _, result := range lexical {
+		if result.MatchType != "contextual" {
+			t.Errorf("lexical match type = %q, want contextual", result.MatchType)
+		}
+		scores[result.SessionID] = result.Score
+	}
+
+	hybrid, err := store.RecallSearch(ctx, query, question, []string{project}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A turn without a vector takes the mean similarity of those with one.
+	similarity := map[string]float64{"alike": 1, "unembedded": 0.5, "unlike": 0}
+	var order []string
+	for _, result := range hybrid {
+		order = append(order, result.SessionID)
+		if result.MatchType != "contextual_hybrid" {
+			t.Errorf("match type with an embedding = %q, want contextual_hybrid", result.MatchType)
+		}
+		want := scores[result.SessionID] * math.Exp(recallSemanticWeight*similarity[result.SessionID])
+		if math.Abs(result.Score-want) > 1e-6*want {
+			t.Errorf("score of %s = %v, want its lexical score %v times exp(%v * %v) = %v",
+				result.SessionID, result.Score, scores[result.SessionID], recallSemanticWeight, similarity[result.SessionID], want)
+		}
+	}
+	if want := []string{"alike", "unembedded", "unlike"}; !slices.Equal(order, want) {
+		t.Fatalf("order with an embedding = %q, want %q", order, want)
 	}
 }

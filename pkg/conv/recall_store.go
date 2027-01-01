@@ -3,6 +3,7 @@ package conv
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -164,9 +165,9 @@ func (s *Store) acquireRecallIndex(ctx context.Context) (index *recallIndex, rel
 // RecallSearch ranks turns for recall with the recall index and returns the
 // best turn of each exchange, best exchange first, among sessions whose
 // project is within projectRoots. With embedding, the query's embedding, it
-// adds each candidate's cosine similarity to its lexical score. It runs no
-// model itself, and returns ErrRecallIndexUnavailable when the index does not
-// match the stored turns.
+// weighs each candidate's lexical score by the cosine similarity of the
+// candidate's stored vector. It runs no model itself, and returns
+// ErrRecallIndexUnavailable when the index does not match the stored turns.
 func (s *Store) RecallSearch(ctx context.Context, query string, embedding []float32, projectRoots []string, limit int) ([]SearchResult, error) {
 	terms := recallQueryTerms(query)
 	index, release, err := s.acquireRecallIndex(ctx)
@@ -206,13 +207,22 @@ func (s *Store) RecallSearch(ctx context.Context, query string, embedding []floa
 		if err != nil {
 			return nil, err
 		}
-		best := candidates[0].result.Score
-		if best <= 0 {
-			best = 1
+		// A turn without a vector is neither preferred nor penalized: it
+		// takes the mean similarity of the turns that have one.
+		var mean float64
+		for _, id := range ids {
+			mean += similarities[id]
+		}
+		if len(similarities) > 0 {
+			mean /= float64(len(similarities))
 		}
 		for i := range candidates {
 			result := &candidates[i].result
-			result.Score = result.Score/best + recallSemanticWeight*similarities[result.TurnID]
+			similarity, ok := similarities[result.TurnID]
+			if !ok {
+				similarity = mean
+			}
+			result.Score *= math.Exp(recallSemanticWeight * similarity)
 			result.MatchType = "contextual_hybrid"
 		}
 		slices.SortStableFunc(candidates, func(a, b candidate) int {

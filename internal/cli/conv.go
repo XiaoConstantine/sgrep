@@ -193,7 +193,7 @@ var convStatusCmd = &cobra.Command{
 func init() {
 	// Recall flags
 	convRecallCmd.Flags().IntVar(&convRecallMaxBytes, "max-bytes", conv.DefaultRecallMaxBytes, "Maximum serialized JSON response size")
-	convRecallCmd.Flags().BoolVar(&convRecallSemantic, "semantic", false, "Add embedding similarity to the ranking (embeds the query; without it recall runs no model)")
+	convRecallCmd.Flags().BoolVar(&convRecallSemantic, "semantic", false, "Weigh the ranking by embedding similarity (embeds the query; without it recall runs no model)")
 	convRecallCmd.Flags().BoolVar(&convRecallRerank, "rerank", false, "Rerank retrieved turns with the cross-encoder (requires sgrep setup --with-rerank)")
 	convRecallCmd.Flags().StringVar(&convRecallCWD, "cwd", "", "Project directory to recall from; results are limited to its repository root (default: working directory)")
 
