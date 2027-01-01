@@ -72,15 +72,26 @@ func (m *Manager) IsReady() bool {
 	return m.isRunning(true)
 }
 
-func (m *Manager) isRunning(requireCompatible bool) bool {
+// IsLaunched reports whether the managed server's process is alive and was
+// started with launch arguments compatible with the current embedding
+// configuration. It asks the server nothing, so a server still loading its
+// model is launched before it is ready. A caller about to send an embedding
+// request can take the answer to that request as the readiness check, which
+// IsReady makes with an embedding request of its own.
+func (m *Manager) IsLaunched() bool {
+	return m.launched(true)
+}
+
+func (m *Manager) launched(requireCompatible bool) bool {
 	pid, err := m.readPID()
 	if err != nil || !processAlive(pid) || !m.ownsProcess(pid) {
 		return false
 	}
-	if requireCompatible && !m.launchCompatible(pid) {
-		return false
-	}
-	return m.embeddingReady()
+	return !requireCompatible || m.launchCompatible(pid)
+}
+
+func (m *Manager) isRunning(requireCompatible bool) bool {
+	return m.launched(requireCompatible) && m.embeddingReady()
 }
 
 func processAlive(pid int) bool {

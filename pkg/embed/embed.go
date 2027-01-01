@@ -23,6 +23,10 @@ import (
 const (
 	defaultEndpoint = "http://localhost:8080"
 	defaultTimeout  = 30 * time.Second
+	// serverCheckTimeout is how long the managed server has to answer the
+	// first request, when that request is its readiness check. It is the
+	// time the server manager gives its own readiness check.
+	serverCheckTimeout = 2 * time.Second
 )
 
 // Config holds embedder configuration (dependency injection).
@@ -48,16 +52,31 @@ func DefaultConfig() Config {
 	}
 }
 
+// managedServer is the embedding server whose lifecycle the embedder manages.
+type managedServer interface {
+	// IsLaunched reports whether the server's process is up with the current
+	// launch arguments, without asking the server anything.
+	IsLaunched() bool
+	// IsReady reports whether the server also answers an embedding request.
+	IsReady() bool
+	// Start starts the server, replacing one that is not ready.
+	Start() error
+}
+
 // Embedder generates embeddings via llama.cpp server.
 type Embedder struct {
 	endpoint   string
 	client     *http.Client
 	cache      *Cache
-	serverMgr  *server.Manager
+	serverMgr  managedServer // nil when the embedder does not manage the server
 	autoStart  bool
 	startOnce  sync.Once
 	startError error
-	eventBox   *util.EventBox
+	// serverChecked is set once the server has been found ready or started.
+	serverChecked atomic.Bool
+	// serverCheckTimeout bounds the request that checks the server.
+	serverCheckTimeout time.Duration
+	eventBox           *util.EventBox
 
 	// Stats
 	totalRequests atomic.Int64
@@ -86,15 +105,15 @@ func NewWithConfig(cfg Config) *Embedder {
 		endpoint = defaultEndpoint
 	}
 
-	var mgr *server.Manager
+	var mgr managedServer
 	if cfg.AutoStart {
 		if cfg.ServerMgr != nil {
 			mgr = cfg.ServerMgr
-			endpoint = mgr.Endpoint()
+			endpoint = cfg.ServerMgr.Endpoint()
 		} else if cfg.Endpoint == "" {
-			mgr, _ = server.NewManager()
-			if mgr != nil {
-				endpoint = mgr.Endpoint()
+			if created, _ := server.NewManager(); created != nil {
+				mgr = created
+				endpoint = created.Endpoint()
 			}
 		}
 	}
@@ -123,12 +142,13 @@ func NewWithConfig(cfg Config) *Embedder {
 	}
 
 	return &Embedder{
-		endpoint:  endpoint,
-		client:    &http.Client{Timeout: timeout, Transport: transport},
-		cache:     NewCache(cacheSize),
-		serverMgr: mgr,
-		autoStart: cfg.AutoStart,
-		eventBox:  cfg.EventBox,
+		endpoint:           endpoint,
+		client:             &http.Client{Timeout: timeout, Transport: transport},
+		cache:              NewCache(cacheSize),
+		serverMgr:          mgr,
+		autoStart:          cfg.AutoStart,
+		serverCheckTimeout: serverCheckTimeout,
+		eventBox:           cfg.EventBox,
 	}
 }
 
@@ -153,8 +173,14 @@ func (e *Embedder) embedText(ctx context.Context, text string) ([]float32, error
 	if err := modelcfg.ValidateInput(text); err != nil {
 		return nil, err
 	}
-	if err := e.ensureServer(); err != nil {
-		return nil, err
+	// Checking that the server is ready costs an embedding request of its
+	// own, which a command that embeds one query would pay on every run. When
+	// the server's process is up, this request is the check instead.
+	probing := e.requestChecksServer()
+	if !probing {
+		if err := e.ensureServer(); err != nil {
+			return nil, err
+		}
 	}
 
 	e.totalRequests.Add(1)
@@ -164,7 +190,13 @@ func (e *Embedder) embedText(ctx context.Context, text string) ([]float32, error
 		return cached, nil
 	}
 
-	embedding, err := e.callLlamaCpp(ctx, text)
+	var embedding []float32
+	var err error
+	if probing {
+		embedding, err = e.checkServerWith(ctx, text)
+	} else {
+		embedding, err = e.callLlamaCpp(ctx, text)
+	}
 	if err != nil {
 		e.errors.Add(1)
 		return nil, err
@@ -174,6 +206,38 @@ func (e *Embedder) embedText(ctx context.Context, text string) ([]float32, error
 	return embedding, nil
 }
 
+// checkServerWith embeds text as the readiness check of the managed server.
+// The server has as long to answer as the readiness check gives it. If it
+// does not, it is checked as any other request would check it, which restarts
+// a server that is not ready, and asked again.
+func (e *Embedder) checkServerWith(ctx context.Context, text string) ([]float32, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, e.serverCheckTimeout)
+	embedding, err := e.callLlamaCpp(checkCtx, text)
+	cancel()
+	if err != nil && ctx.Err() == nil {
+		if startErr := e.ensureServer(); startErr != nil {
+			return nil, startErr
+		}
+		embedding, err = e.callLlamaCpp(ctx, text)
+	}
+	if err == nil {
+		// The answer shows the server is ready: no later request checks.
+		e.startOnce.Do(func() {})
+		e.serverChecked.Store(true)
+	}
+	return embedding, err
+}
+
+// requestChecksServer reports whether the embedding request about to be sent
+// can stand in for the readiness check of the managed server: no check has
+// run yet, and the server's process is up with the current launch arguments.
+func (e *Embedder) requestChecksServer() bool {
+	if !e.autoStart || e.serverMgr == nil || e.serverChecked.Load() {
+		return false
+	}
+	return e.serverMgr.IsLaunched()
+}
+
 // ensureServer starts the embedding server if auto-start is enabled.
 func (e *Embedder) ensureServer() error {
 	if !e.autoStart || e.serverMgr == nil {
@@ -181,6 +245,7 @@ func (e *Embedder) ensureServer() error {
 	}
 
 	e.startOnce.Do(func() {
+		defer e.serverChecked.Store(true)
 		if !e.serverMgr.IsReady() {
 			// Emit event if eventBox is configured
 			if e.eventBox != nil {

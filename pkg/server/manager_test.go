@@ -46,6 +46,33 @@ func TestManager_IsRunning(t *testing.T) {
 	}
 }
 
+func TestManager_IsLaunchedAsksTheServerNothing(t *testing.T) {
+	// The process is up but does not serve embeddings yet.
+	mgr, closeServer := runningTestManager(t, http.StatusServiceUnavailable)
+	defer closeServer()
+	if !mgr.IsLaunched() {
+		t.Fatal("a live managed process should be launched before it is ready")
+	}
+	if mgr.IsReady() {
+		t.Fatal("a server that fails embedding requests should not be ready")
+	}
+
+	mgr.launchCheck = func(int) bool { return false }
+	if mgr.IsLaunched() {
+		t.Fatal("a server with incompatible launch arguments should not be launched")
+	}
+
+	mgr.launchCheck = nil
+	mgr.processCheck = func(int) bool { return false }
+	if mgr.IsLaunched() {
+		t.Fatal("a process the manager does not own should not be launched")
+	}
+
+	if (&Manager{sgrepHome: t.TempDir(), port: mgr.port, host: "localhost"}).IsLaunched() {
+		t.Fatal("a manager without a PID file should not be launched")
+	}
+}
+
 func TestManager_IncompatibleServerIsRunningButNotReady(t *testing.T) {
 	mgr, closeServer := runningTestManager(t, http.StatusOK)
 	defer closeServer()

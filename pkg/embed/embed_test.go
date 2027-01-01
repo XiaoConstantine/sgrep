@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -546,5 +547,166 @@ func BenchmarkValidateEmbeddingInput(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = modelcfg.ValidateInput(text)
+	}
+}
+
+// fakeManagedServer records what the embedder asks of its server.
+type fakeManagedServer struct {
+	launched, ready bool
+	startErr        error
+
+	launchedCalls, readyCalls, starts int
+}
+
+func (f *fakeManagedServer) IsLaunched() bool { f.launchedCalls++; return f.launched }
+func (f *fakeManagedServer) IsReady() bool    { f.readyCalls++; return f.ready }
+func (f *fakeManagedServer) Start() error {
+	f.starts++
+	if f.startErr == nil {
+		f.ready = true
+	}
+	return f.startErr
+}
+
+// managedTestEmbedder returns an embedder that manages fake and sends its
+// requests to a server that fails the first failures of them. requests
+// counts the requests the server has received.
+func managedTestEmbedder(t *testing.T, fake *fakeManagedServer, failures int) (e *Embedder, requests *atomic.Int32) {
+	t.Helper()
+	requests = new(atomic.Int32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if int(requests.Add(1)) <= failures {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(struct {
+			Embedding []float32 `json:"embedding"`
+		}{Embedding: []float32{0.1, 0.2, 0.3}})
+	}))
+	t.Cleanup(srv.Close)
+	e = NewWithConfig(Config{Endpoint: srv.URL})
+	e.serverMgr, e.autoStart = fake, true
+	return e, requests
+}
+
+func TestEmbedFirstRequestChecksLaunchedServer(t *testing.T) {
+	fake := &fakeManagedServer{launched: true}
+	e, requests := managedTestEmbedder(t, fake, 0)
+
+	if _, err := e.EmbedQuery(context.Background(), "first"); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 || fake.readyCalls != 0 || fake.starts != 0 {
+		t.Fatalf("a launched server that answers took %d requests, %d readiness checks and %d starts; want 1, 0, 0", requests.Load(), fake.readyCalls, fake.starts)
+	}
+
+	// The answer settled that the server is ready: later requests ask nothing.
+	if _, err := e.EmbedQuery(context.Background(), "second"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.EmbedDocuments(context.Background(), []string{"third"}); err != nil {
+		t.Fatal(err)
+	}
+	if fake.launchedCalls != 1 || fake.readyCalls != 0 || fake.starts != 0 {
+		t.Fatalf("later requests made %d launch checks, %d readiness checks and %d starts; want 1, 0, 0", fake.launchedCalls, fake.readyCalls, fake.starts)
+	}
+}
+
+func TestEmbedChecksLaunchedServerThatDoesNotAnswer(t *testing.T) {
+	t.Run("ready after all", func(t *testing.T) {
+		fake := &fakeManagedServer{launched: true, ready: true}
+		e, requests := managedTestEmbedder(t, fake, 1)
+		if _, err := e.EmbedQuery(context.Background(), "query"); err != nil {
+			t.Fatal(err)
+		}
+		if requests.Load() != 2 || fake.readyCalls != 1 || fake.starts != 0 {
+			t.Fatalf("%d requests, %d readiness checks, %d starts; want 2, 1, 0", requests.Load(), fake.readyCalls, fake.starts)
+		}
+	})
+	t.Run("restarted", func(t *testing.T) {
+		fake := &fakeManagedServer{launched: true}
+		e, requests := managedTestEmbedder(t, fake, 1)
+		if _, err := e.EmbedQuery(context.Background(), "query"); err != nil {
+			t.Fatal(err)
+		}
+		if requests.Load() != 2 || fake.starts != 1 {
+			t.Fatalf("%d requests, %d starts; want 2, 1", requests.Load(), fake.starts)
+		}
+	})
+	t.Run("cannot start", func(t *testing.T) {
+		fake := &fakeManagedServer{launched: true, startErr: context.DeadlineExceeded}
+		e, requests := managedTestEmbedder(t, fake, 1)
+		if _, err := e.EmbedQuery(context.Background(), "query"); err != context.DeadlineExceeded {
+			t.Fatalf("err = %v, want the start error", err)
+		}
+		if requests.Load() != 1 {
+			t.Fatalf("%d requests, want 1: a server that cannot start is not asked again", requests.Load())
+		}
+		if _, _, errors := e.Stats(); errors != 1 {
+			t.Fatalf("%d errors counted, want 1", errors)
+		}
+	})
+	t.Run("hangs", func(t *testing.T) {
+		// The server takes the first request and never answers it.
+		fake := &fakeManagedServer{launched: true}
+		var requests atomic.Int32
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requests.Add(1) == 1 {
+				<-release
+				return
+			}
+			_ = json.NewEncoder(w).Encode(struct {
+				Embedding []float32 `json:"embedding"`
+			}{Embedding: []float32{0.1, 0.2, 0.3}})
+		}))
+		// Closing the server waits for the request left unanswered.
+		t.Cleanup(srv.Close)
+		t.Cleanup(func() { close(release) })
+		e := NewWithConfig(Config{Endpoint: srv.URL})
+		e.serverMgr, e.autoStart = fake, true
+		e.serverCheckTimeout = 50 * time.Millisecond
+
+		started := time.Now()
+		if _, err := e.EmbedQuery(context.Background(), "query"); err != nil {
+			t.Fatal(err)
+		}
+		if requests.Load() != 2 || fake.starts != 1 {
+			t.Fatalf("%d requests, %d starts; want 2, 1", requests.Load(), fake.starts)
+		}
+		// Without its own deadline the check would wait out the client's
+		// timeout of 30 seconds.
+		if elapsed := time.Since(started); elapsed > 5*time.Second {
+			t.Fatalf("a server that never answers was restarted after %v, want about %v", elapsed, e.serverCheckTimeout)
+		}
+	})
+	t.Run("canceled", func(t *testing.T) {
+		fake := &fakeManagedServer{launched: true, ready: true}
+		e, _ := managedTestEmbedder(t, fake, 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := e.EmbedQuery(ctx, "query"); err == nil {
+			t.Fatal("a canceled request succeeded")
+		}
+		if fake.readyCalls != 0 || fake.starts != 0 {
+			t.Fatalf("a canceled request made %d readiness checks and %d starts; want none", fake.readyCalls, fake.starts)
+		}
+	})
+}
+
+func TestEmbedStartsServerThatIsNotLaunched(t *testing.T) {
+	fake := &fakeManagedServer{}
+	e, requests := managedTestEmbedder(t, fake, 0)
+	if _, err := e.EmbedQuery(context.Background(), "query"); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 || fake.readyCalls != 1 || fake.starts != 1 {
+		t.Fatalf("%d requests, %d readiness checks, %d starts; want 1, 1, 1", requests.Load(), fake.readyCalls, fake.starts)
+	}
+	if _, err := e.EmbedQuery(context.Background(), "another"); err != nil {
+		t.Fatal(err)
+	}
+	if fake.launchedCalls != 1 || fake.readyCalls != 1 || fake.starts != 1 {
+		t.Fatalf("a second request made %d launch checks, %d readiness checks, %d starts in all; want 1, 1, 1", fake.launchedCalls, fake.readyCalls, fake.starts)
 	}
 }
