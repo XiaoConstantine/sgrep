@@ -141,6 +141,21 @@ const (
 	recallMaxMatches = 8
 	// recallRerankCandidates is how many retrieved turns the reranker reorders.
 	recallRerankCandidates = 30
+	// recallRerankTrust and recallRerankDoubt weigh the reranker's score
+	// against the retrieval score of a turn the recall index retrieved. The
+	// reranker's score is a logit, positive when it judges that the turn
+	// answers the question, and the turn ranks by
+	//
+	//	log(retrieval score) + weight * reranker score
+	//
+	// where weight is recallRerankTrust for a positive score and
+	// recallRerankDoubt for a negative one. The reranker reads at most
+	// recallRerankDocBytes of a turn, the start and the end of a long one,
+	// so it can miss an answer that retrieval found: its judgment against a
+	// turn counts for less than its judgment for one. Ordering by its score
+	// alone found fewer answers in long agent sessions than retrieval did.
+	recallRerankTrust = 1.0
+	recallRerankDoubt = 1.0 / 3
 	// recallRerankDocBytes bounds each reranked document; cross-encoder cost
 	// grows with document length.
 	recallRerankDocBytes = 1024
@@ -284,7 +299,7 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 	}
 	// Results of the recall index are framed from excerpts of their sessions.
 	excerpts := response.RetrievalMode != "hybrid" && response.RetrievalMode != "lexical_fallback"
-	results = s.rerankResults(ctx, query, results, response)
+	results = s.rerankResults(ctx, query, results, response, excerpts)
 	groups, inconsistent := s.groupRecallResults(ctx, results, projectRoots, excerpts)
 	if s.snapshot != nil {
 		currentGeneration, generationErr := s.snapshot.ConversationGeneration(ctx)
@@ -308,7 +323,7 @@ func (s *RecallService) Recall(ctx context.Context, query string, opts RecallOpt
 		}
 		results, err = retrieve()
 		if err == nil {
-			results = s.rerankResults(ctx, query, results, response)
+			results = s.rerankResults(ctx, query, results, response, excerpts)
 			groups, inconsistent = s.groupRecallResults(ctx, results, projectRoots, excerpts)
 		}
 		if s.snapshot != nil && err == nil {
@@ -425,14 +440,24 @@ func newRecallResponse(query string, maxBytes int) *RecallResponse {
 
 // rerankResults reorders the top retrieved turns with the reranker. Each turn
 // is scored with its exchange's opening prompt when it has no prompt of its
-// own, since that prompt often names the subject a question asks about. If
-// reranking fails, results keep their retrieval order and a warning says so.
-func (s *RecallService) rerankResults(ctx context.Context, query string, results []SearchResult, response *RecallResponse) []SearchResult {
+// own, since that prompt often names the subject a question asks about. With
+// contextual, the results come from the recall index: their scores then
+// weigh in with the reranker's, and the index says which turn opened each
+// exchange, so no whole session is read. Otherwise the reranker's score
+// alone orders the turns. If reranking fails, results keep their retrieval
+// order and a warning says so.
+func (s *RecallService) rerankResults(ctx context.Context, query string, results []SearchResult, response *RecallResponse, contextual bool) []SearchResult {
 	if s.reranker == nil || len(results) < 2 {
 		return results
 	}
 	n := min(len(results), recallRerankCandidates)
 	sessions := make(map[string]*Session)
+	if contextual && s.excerpts != nil {
+		// A session the excerpts leave out is read whole below.
+		if excerpts, err := s.excerpts.RecallExcerpts(ctx, results[:n]); err == nil {
+			sessions = excerpts
+		}
+	}
 	documents := make([]string, n)
 	for i, result := range results[:n] {
 		text := strings.TrimSpace(result.UserContent + "\n" + result.AssistContent)
@@ -461,6 +486,23 @@ func (s *RecallService) rerankResults(ctx context.Context, query string, results
 	for _, result := range scored {
 		if result.Index >= 0 && result.Index < n {
 			scores[result.Index] = result.Score
+		}
+	}
+	if contextual {
+		for i, score := range scores {
+			// The recall index scores every turn it returns above zero; a
+			// turn without such a score, or one the reranker did not score,
+			// goes after those that have both.
+			retrieval := results[i].Score
+			if math.IsInf(score, -1) || retrieval <= 0 {
+				scores[i] = math.Inf(-1)
+				continue
+			}
+			weight := recallRerankTrust
+			if score < 0 {
+				weight = recallRerankDoubt
+			}
+			scores[i] = math.Log(retrieval) + weight*score
 		}
 	}
 	order := make([]int, n)

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XiaoConstantine/sgrep/pkg/rerank"
 )
 
 // recallTestStore returns a store that holds sessions and whose recall index
@@ -487,4 +489,113 @@ func TestRecallScoresByEmbeddingWithoutLoadingTheSidecar(t *testing.T) {
 		t.Fatal("the vector search did not load the sidecar")
 	}
 	recall()
+}
+
+// rerankerFunc scores the documents it is given, in their order.
+type rerankerFunc func(documents []string) []rerank.RerankResult
+
+func (f rerankerFunc) Rerank(_ context.Context, _ string, documents []string) ([]rerank.RerankResult, error) {
+	return f(documents), nil
+}
+
+// countingSessionReader counts the whole sessions read through it.
+type countingSessionReader struct {
+	recallSessionReader
+	sessions int
+}
+
+func (c *countingSessionReader) GetSession(ctx context.Context, id string) (*Session, error) {
+	c.sessions++
+	return c.recallSessionReader.GetSession(ctx, id)
+}
+
+func TestRecallRerankWeighsTheRerankerAgainstTheRecallIndex(t *testing.T) {
+	project := t.TempDir()
+	store := recallTestStore(t,
+		// The answer holds every word of the question, in a turn without a
+		// prompt of its own.
+		recallTestSession("strong", project,
+			Turn{UserContent: "Find out how long the uploader waits between attempts.", AssistContent: "Reading the worker loop first."},
+			Turn{AssistContent: "The export job retry delay is configured in export.toml as retry_delay."},
+		),
+		recallTestSession("weak", project,
+			Turn{UserContent: "Where is configuration documented?", AssistContent: "The retry settings are in the operations guide."},
+		),
+	)
+	ctx := context.Background()
+	const question = "export job retry delay configured"
+	retrieved, err := store.RecallSearch(ctx, question, nil, []string{project}, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(retrieved) != 2 || retrieved[0].TurnID != "strong:1" || retrieved[1].TurnID != "weak:0" {
+		t.Fatalf("retrieved %+v, want strong:1 then weak:0", retrieved)
+	}
+	// lead is how far retrieval puts the strong match ahead, in the units of
+	// a reranker score.
+	lead := math.Log(retrieved[0].Score / retrieved[1].Score)
+
+	recall := func(scores func(documents []string) []rerank.RerankResult) (first string, documents []string, sessionsRead int) {
+		t.Helper()
+		reader := &countingSessionReader{recallSessionReader: store}
+		service := &RecallService{
+			turns: NewSearcher(store, nil), sessions: reader, excerpts: store, snapshot: store,
+			reranker: rerankerFunc(func(given []string) []rerank.RerankResult {
+				documents = given
+				return scores(given)
+			}),
+		}
+		response, err := service.Recall(ctx, question, RecallOptions{CurrentDir: project})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.RetrievalMode != "contextual" || len(response.Warnings) != 0 {
+			t.Fatalf("mode %q, warnings %+v; want a contextual recall without warnings", response.RetrievalMode, response.Warnings)
+		}
+		for _, session := range response.Sessions {
+			for _, evidence := range session.Evidence {
+				if evidence.MatchRank == 1 {
+					first = session.SessionID
+				}
+			}
+		}
+		return first, documents, reader.sessions
+	}
+	both := func(strong, weak float64) func([]string) []rerank.RerankResult {
+		return func([]string) []rerank.RerankResult {
+			return []rerank.RerankResult{{Index: 0, Score: strong}, {Index: 1, Score: weak}}
+		}
+	}
+
+	// The reranker judges against both turns, and the strong match more so,
+	// by more than retrieval's lead. Its doubt counts for a third, so the
+	// match retrieval found stays first.
+	first, documents, sessionsRead := recall(both(-1.5*lead, -0.01))
+	if first != "strong" {
+		t.Errorf("first match = %q, want the retrieval order to survive the reranker's doubt", first)
+	}
+	// The strong match has no prompt of its own: the reranker reads it with
+	// the prompt that opened its exchange, which only the recall index's
+	// excerpts supplied.
+	if len(documents) != 2 || !strings.HasPrefix(documents[0], "Find out how long the uploader waits between attempts.\n") {
+		t.Errorf("reranked documents = %q, want the strong match after its exchange's opening prompt", documents)
+	}
+	if sessionsRead != 0 {
+		t.Errorf("recall read %d whole sessions, want none", sessionsRead)
+	}
+
+	// The same difference in favor of the weak match counts in full.
+	if first, _, _ := recall(both(0.01, 1.5*lead+0.02)); first != "weak" {
+		t.Errorf("first match = %q, want the turn the reranker judges relevant", first)
+	}
+	// Within retrieval's lead, the reranker's preference changes nothing.
+	if first, _, _ := recall(both(0.01, 0.5*lead)); first != "strong" {
+		t.Errorf("first match = %q, want retrieval's lead to outweigh a smaller preference of the reranker", first)
+	}
+	// A turn the reranker did not score goes after the turns it scored.
+	if first, _, _ := recall(func([]string) []rerank.RerankResult {
+		return []rerank.RerankResult{{Index: 1, Score: -5}}
+	}); first != "weak" {
+		t.Errorf("first match = %q, want the only turn the reranker scored", first)
+	}
 }
