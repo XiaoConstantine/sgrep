@@ -58,9 +58,15 @@ const (
 	guardianRegistrationLimit = 4 << 10
 )
 
+// registeredSupervisorExecutable is the executable of this process, which a
+// reranker launch stages as its supervisor. RunSupervisorCommand starts
+// registering it when the process starts; done is closed when the
+// registration or err is set.
 var registeredSupervisorExecutable struct {
 	sync.RWMutex
 	supervisorExecutableRegistration
+	done chan struct{}
+	err  error
 }
 
 type supervisorExecutableRegistration struct {
@@ -162,29 +168,68 @@ func RunSupervisorCommand(args []string) (bool, error) {
 	if os.Getenv(supervisorModeEnv) == "1" {
 		return true, fmt.Errorf("invalid private reranker command")
 	}
+	registerSupervisorExecutable()
+	return false, nil
+}
+
+// registerSupervisorExecutable starts registering the running executable:
+// opening it, checking that it is the image this process runs, and hashing
+// it. Those steps read the whole binary, which takes longer than most
+// commands, and only a reranker launch uses the result. So they run beside
+// the command instead of before it, starting where they used to run, and
+// registeredSupervisorExecutableResult waits for them. A command that never
+// starts the reranker no longer waits, and no longer fails when its own
+// executable cannot be registered.
+func registerSupervisorExecutable() {
+	registeredSupervisorExecutable.Lock()
+	defer registeredSupervisorExecutable.Unlock()
+	if registeredSupervisorExecutable.done != nil {
+		return
+	}
+	done := make(chan struct{})
+	registeredSupervisorExecutable.done = done
+	go func() {
+		registration, err := currentSupervisorExecutableRegistration()
+		registeredSupervisorExecutable.Lock()
+		registeredSupervisorExecutable.supervisorExecutableRegistration, registeredSupervisorExecutable.err = registration, err
+		registeredSupervisorExecutable.Unlock()
+		close(done)
+	}()
+}
+
+// registeredSupervisorExecutableResult returns the registration started by
+// RunSupervisorCommand, waiting until it is complete. The registration is
+// empty when RunSupervisorCommand was never called.
+func registeredSupervisorExecutableResult() (supervisorExecutableRegistration, error) {
+	registeredSupervisorExecutable.RLock()
+	done := registeredSupervisorExecutable.done
+	registeredSupervisorExecutable.RUnlock()
+	if done == nil {
+		return supervisorExecutableRegistration{}, nil
+	}
+	<-done
+	registeredSupervisorExecutable.RLock()
+	defer registeredSupervisorExecutable.RUnlock()
+	return registeredSupervisorExecutable.supervisorExecutableRegistration, registeredSupervisorExecutable.err
+}
+
+// currentSupervisorExecutableRegistration registers the executable this
+// process runs.
+func currentSupervisorExecutableRegistration() (supervisorExecutableRegistration, error) {
 	executable, err := os.Executable()
 	if err != nil {
-		return false, fmt.Errorf("register reranker supervisor executable: %w", err)
+		return supervisorExecutableRegistration{}, err
 	}
 	file, err := openCurrentSupervisorExecutable(executable)
 	if err != nil {
-		return false, fmt.Errorf("register reranker supervisor executable: %w", err)
+		return supervisorExecutableRegistration{}, err
 	}
 	registration, err := newSupervisorExecutableRegistration(executable, file)
 	if err != nil {
 		_ = file.Close()
-		return false, fmt.Errorf("register reranker supervisor executable: %w", err)
+		return supervisorExecutableRegistration{}, err
 	}
-	registeredSupervisorExecutable.Lock()
-	if registeredSupervisorExecutable.File == nil {
-		registeredSupervisorExecutable.supervisorExecutableRegistration = registration
-		file = nil
-	}
-	registeredSupervisorExecutable.Unlock()
-	if file != nil {
-		_ = file.Close()
-	}
-	return false, nil
+	return registration, nil
 }
 
 func newSupervisorExecutableRegistration(path string, file *os.File) (supervisorExecutableRegistration, error) {

@@ -386,9 +386,10 @@ func (m *RerankerManager) commitSupervisorAdoption(state rerankerPIDState) error
 }
 
 func (m *RerankerManager) findSupervisorExecutable() (supervisorExecutableRegistration, error) {
-	registeredSupervisorExecutable.RLock()
-	registered := registeredSupervisorExecutable.supervisorExecutableRegistration
-	registeredSupervisorExecutable.RUnlock()
+	registered, err := registeredSupervisorExecutableResult()
+	if err != nil {
+		return supervisorExecutableRegistration{}, fmt.Errorf("register reranker supervisor executable: %w", err)
+	}
 	if registered.Path == "" || registered.Device == 0 || registered.Inode == 0 || registered.Size <= 0 || registered.File == nil {
 		return supervisorExecutableRegistration{}, fmt.Errorf("reranker supervision is unavailable: the host command must call rerank.RunSupervisorCommand before normal command dispatch")
 	}
