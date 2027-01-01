@@ -426,3 +426,65 @@ func TestRecallReweighsLexicalMatchesByEmbedding(t *testing.T) {
 		t.Fatalf("order with an embedding = %q, want %q", order, want)
 	}
 }
+
+func TestRecallScoresByEmbeddingWithoutLoadingTheSidecar(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "conv.db")
+	project := t.TempDir()
+	writer, err := NewStore(StoreConfig{DBPath: dbPath, Dims: defaultDims})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	turn := Turn{UserContent: "Why does the nightly export job time out?", AssistContent: "The export job waits on a lock that compaction holds."}
+	for _, id := range []string{"alike", "unlike"} {
+		if err := writer.StoreSession(ctx, recallTestSession(id, project, turn)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	question := make([]float32, defaultDims)
+	question[0] = 1
+	orthogonal := make([]float32, defaultDims)
+	orthogonal[1] = 1
+	if err := writer.StoreTurnEmbeddingBatch(ctx, []string{"unlike:0", "alike:0"}, [][]float32{orthogonal, question}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.RebuildTQVectorStore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.RefreshRecallIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader, err := OpenStoreReadOnly(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	recall := func() {
+		t.Helper()
+		results, err := reader.RecallSearch(ctx, "nightly export job time out", question, []string{project}, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != 2 || results[0].SessionID != "alike" || results[0].MatchType != "contextual_hybrid" {
+			t.Fatalf("recall with an embedding returned %+v, want the session whose vector is the question's first", results)
+		}
+	}
+	// Scoring a few turns reads their vectors from the database: loading the
+	// sidecar would read the vector of every stored turn.
+	recall()
+	if reader.tq != nil {
+		t.Fatal("recall loaded the vector sidecar")
+	}
+	// Once a vector search has loaded the sidecar, recall scores with it.
+	if _, err := reader.VectorSearch(ctx, question, 2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if reader.tq == nil {
+		t.Fatal("the vector search did not load the sidecar")
+	}
+	recall()
+}

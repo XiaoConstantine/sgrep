@@ -386,40 +386,40 @@ func (s *Store) RecallExcerpts(ctx context.Context, results []SearchResult) (map
 }
 
 // turnSimilarities returns the cosine similarity of embedding to the stored
-// vector of each turn in ids, from the compact sidecar when it is current and
-// from the SQL embeddings otherwise. Turns without a vector are absent.
+// vector of each turn in ids. Turns without a vector are absent.
+//
+// It reads the vectors of those turns from the database, unless this process
+// has already loaded the compact sidecar and it is current. Loading the
+// sidecar reads and checks the vector of every stored turn, which costs a
+// command that scores a few hundred turns once more than the scoring does,
+// and more the longer the history.
 func (s *Store) turnSimilarities(ctx context.Context, embedding []float32, ids []string) (map[string]float64, error) {
 	similarities := make(map[string]float64, len(ids))
 	if len(ids) == 0 {
 		return similarities, nil
 	}
-	available, err := s.ensureCurrentTQ(ctx)
+	s.tqMu.RLock()
+	tq := s.tq
+	generation := s.tqGeneration
+	var distances map[string]float64
+	var err error
+	if tq != nil {
+		distances, err = tq.ScoreByID(ctx, embedding, ids)
+	}
+	s.tqMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
-	if available {
-		s.tqMu.RLock()
-		tq := s.tq
-		generation := s.tqGeneration
-		var distances map[string]float64
-		if tq != nil {
-			distances, err = tq.ScoreByID(ctx, embedding, ids)
-		}
-		s.tqMu.RUnlock()
+	if tq != nil {
+		current, err := s.ConversationGeneration(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if tq != nil {
-			current, err := s.ConversationGeneration(ctx)
-			if err != nil {
-				return nil, err
+		if current == generation {
+			for id, distance := range distances {
+				similarities[id] = clampSimilarity(1.0 - distance)
 			}
-			if current == generation {
-				for id, distance := range distances {
-					similarities[id] = clampSimilarity(1.0 - distance)
-				}
-				return similarities, nil
-			}
+			return similarities, nil
 		}
 	}
 	const batchSize = 500
