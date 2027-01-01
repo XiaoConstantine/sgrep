@@ -99,24 +99,18 @@ func (m *Manager) ownsProcess(pid int) bool {
 		return m.processCheck(pid)
 	}
 	expectedStart, err := m.readProcessStartIdentity()
-	if err != nil || expectedStart == "" || processStartIdentity(pid) != expectedStart {
+	if err != nil || expectedStart == "" || !processStartedAt(pid, expectedStart) {
 		return false
 	}
-	output, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-	if err != nil {
+	args, err := processArgs(pid)
+	if err != nil || len(args) == 0 {
 		return false
 	}
-	command := strings.TrimSpace(string(output))
-	fields := strings.Fields(command)
-	if len(fields) == 0 {
-		return false
-	}
-	executable := filepath.Base(fields[0])
+	executable := filepath.Base(args[0])
 	if executable != "llama-server" && executable != "llama-server-metal" {
 		return false
 	}
-	return strings.Contains(command, "--port "+strconv.Itoa(m.port)) ||
-		strings.Contains(command, "--port="+strconv.Itoa(m.port))
+	return containsArgValue(args, "--port", strconv.Itoa(m.port))
 }
 
 func (m *Manager) embeddingReady() bool {
@@ -160,12 +154,12 @@ func (m *Manager) launchCompatible(pid int) bool {
 	if m.processCheck != nil {
 		return true
 	}
-	output, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	args, err := processArgs(pid)
 	if err != nil {
 		return false
 	}
 	_, parallelSlots, contextSize := launchResources(runtime.NumCPU())
-	return launchArgsCompatible(strings.Fields(strings.TrimSpace(string(output))), parallelSlots, contextSize)
+	return launchArgsCompatible(args, parallelSlots, contextSize)
 }
 
 func launchArgsCompatible(args []string, parallelSlots, contextSize int) bool {
@@ -450,12 +444,42 @@ func (m *Manager) readProcessStartIdentity() (string, error) {
 	return strings.TrimSpace(lines[1]), nil
 }
 
+// processStartIdentity returns when pid started, as ps prints it. The PID
+// file records it so that a recycled PID is not mistaken for the server.
 func processStartIdentity(pid int) string {
 	output, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "lstart=").Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(output))
+}
+
+// psStartLayout is how ps prints a start time in the C and English locales.
+const psStartLayout = "Mon Jan _2 15:04:05 2006"
+
+// processStartedAt reports whether pid's start identity is identity, as
+// processStartIdentity records it. Every command that embeds a query asks
+// this, so it reads the start time from the kernel, which takes microseconds
+// where running ps takes milliseconds. In another locale, or wherever ps
+// derives the time differently, the two spellings differ, and ps decides.
+func processStartedAt(pid int, identity string) bool {
+	if started, err := nativeProcessStart(pid); err == nil && started.Local().Format(psStartLayout) == identity {
+		return true
+	}
+	return processStartIdentity(pid) == identity
+}
+
+// processArgs returns the arguments pid was started with, from the kernel
+// when it provides them and from ps otherwise.
+func processArgs(pid int) ([]string, error) {
+	if args, err := nativeProcessArgs(pid); err == nil && len(args) > 0 {
+		return args, nil
+	}
+	output, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(strings.TrimSpace(string(output))), nil
 }
 
 func (m *Manager) removePIDFile() {
