@@ -38,6 +38,10 @@ type TQVectorStore struct {
 	file *os.File
 	data []byte
 
+	// The digest of data, which stays as it was mapped until Close.
+	sumOnce sync.Once
+	sum     string
+
 	dims        int
 	bits        int
 	vectorCount int
@@ -55,10 +59,13 @@ func (s *TQVectorStore) ContentSHA256() string {
 	if s == nil {
 		return ""
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	sum := sha256.Sum256(s.data)
-	return hex.EncodeToString(sum[:])
+	s.sumOnce.Do(func() {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		sum := sha256.Sum256(s.data)
+		s.sum = hex.EncodeToString(sum[:])
+	})
+	return s.sum
 }
 
 // TQVectorBuildOptions configures TQVectorStore export.

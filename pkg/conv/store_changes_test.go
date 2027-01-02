@@ -435,3 +435,102 @@ func TestClearingEmbeddingsOfAnotherFormatAdvancesTheGeneration(t *testing.T) {
 	}
 	_ = reader.Close()
 }
+
+// The store counts its embeddings and its turns without one through indexes.
+// The counts must be those of the statements that read every vector, whatever
+// the store holds: embeddings without a vector, embeddings of no turn, turns
+// without an embedding.
+func TestEmbeddingCountsReadFromIndexesAreThoseOfReadingEveryVector(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewStore(StoreConfig{DBPath: filepath.Join(t.TempDir(), "conv.db"), Dims: defaultDims})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	indexer := NewIndexer(IndexerConfig{Store: store, Embedder: &contentEmbedder{}})
+	started := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+	for s := 0; s < 4; s++ {
+		session := &Session{ID: fmt.Sprintf("s%d", s), Agent: AgentClaudeCode, ProjectPath: "/repo", StartedAt: started}
+		for i := 0; i < 5; i++ {
+			session.Turns = append(session.Turns, Turn{Index: i, UserContent: fmt.Sprintf("question %d of %d", i, s), AssistContent: "an answer", Timestamp: started})
+		}
+		indexSession(t, indexer, session)
+	}
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := store.db.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(statement string) int {
+		t.Helper()
+		var n int
+		if err := store.db.QueryRowContext(ctx, statement).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	compare := func(name string, wantEmbeddings, wantUncovered int) {
+		t.Helper()
+		embeddings := count(`SELECT COUNT(*) FROM conv_turn_embeddings WHERE embedding IS NOT NULL`)
+		uncovered := count(`
+			SELECT COUNT(*) FROM conv_turns t LEFT JOIN conv_turn_embeddings e ON e.turn_id = t.id
+			WHERE e.turn_id IS NULL OR e.embedding IS NULL`)
+		if embeddings != wantEmbeddings || uncovered != wantUncovered {
+			t.Fatalf("%s: reading every vector counts %d embeddings and %d turns without one, the test expects %d and %d", name, embeddings, uncovered, wantEmbeddings, wantUncovered)
+		}
+		if got := count(embeddingCountQuery); got != embeddings {
+			t.Errorf("%s: counted %d embeddings with a vector, reading every vector counts %d", name, got, embeddings)
+		}
+		if got := count(uncoveredTurnsQuery); got != uncovered {
+			t.Errorf("%s: counted %d turns without an embedding, reading every vector counts %d", name, got, uncovered)
+		}
+		if got, err := store.turnEmbeddingCount(ctx); err != nil || got != embeddings {
+			t.Errorf("%s: the store counts %d embeddings, %v", name, got, err)
+		}
+	}
+	compare("as indexed", 20, 0)
+	exec(`DELETE FROM conv_turn_embeddings WHERE turn_id = 's0:1'`)
+	compare("an embedding removed", 19, 1)
+	exec(`UPDATE conv_turn_embeddings SET embedding = NULL WHERE turn_id = 's1:2'`)
+	compare("an embedding without a vector", 18, 2)
+	exec(`INSERT INTO conv_turn_embeddings (turn_id, embedding) VALUES ('of-no-turn', NULL)`)
+	compare("an embedding of no turn, without a vector", 18, 2)
+	exec(`INSERT INTO conv_turn_embeddings (turn_id, embedding) SELECT 'stray', embedding FROM conv_turn_embeddings WHERE turn_id = 's2:0'`)
+	compare("an embedding of no turn", 19, 2)
+	exec(`DELETE FROM conv_turns WHERE id = 's1:2'`)
+	compare("the turn of the embedding without a vector removed", 19, 1)
+	exec(`DELETE FROM conv_turns WHERE id = 's3:4'`)
+	compare("a turn removed", 19, 1)
+	exec(`UPDATE conv_turn_embeddings SET embedding = NULL WHERE turn_id IN ('s2:1', 's2:3')`)
+	compare("two more embeddings without a vector", 17, 3)
+	exec(`DELETE FROM conv_turn_embeddings`)
+	compare("no embedding", 0, 18)
+
+	// Counting must not read the vectors: it is asked before every search
+	// that uses them.
+	for _, statement := range []string{embeddingCountQuery, uncoveredTurnsQuery} {
+		rows, err := store.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+statement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		_ = rows.Close()
+		for _, step := range plan {
+			if strings.Contains(step, "conv_turn_embeddings") && !strings.Contains(step, "INDEX") {
+				t.Errorf("a count reads the embeddings themselves: %q in the plan %q", step, plan)
+			}
+		}
+		if !strings.Contains(strings.Join(plan, "\n"), "idx_turn_embeddings_unset") {
+			t.Errorf("the embeddings without a vector are not found by their index: plan %q", plan)
+		}
+	}
+}

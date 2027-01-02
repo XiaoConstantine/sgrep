@@ -284,12 +284,7 @@ func (s *Store) finalizeEmbeddingFormat(ctx context.Context) error {
 	}
 
 	var missing int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*)
-		FROM conv_turns t
-		LEFT JOIN conv_turn_embeddings e ON e.turn_id = t.id
-		WHERE e.turn_id IS NULL OR e.embedding IS NULL
-	`).Scan(&missing); err != nil {
+	if err := tx.QueryRowContext(ctx, uncoveredTurnsQuery).Scan(&missing); err != nil {
 		return fmt.Errorf("verify conversation embedding coverage: %w", err)
 	}
 	if missing != 0 {
@@ -300,6 +295,14 @@ func (s *Store) finalizeEmbeddingFormat(ctx context.Context) error {
 		convEmbeddingFormatVersionKey: modelcfg.EmbeddingFormatVersion,
 		convEmbeddingContextTokensKey: modelcfg.ConversationContextTokens(),
 	} {
+		// Most often the store says so already, and then nothing is written.
+		var stored sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM conv_metadata WHERE key = ?`, key).Scan(&stored); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("finalize conversation embedding metadata: %w", err)
+		}
+		if stored.Valid && stored.Int64 == int64(value) {
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO conv_metadata (key, value) VALUES (?, ?)`, key, value); err != nil {
 			return fmt.Errorf("finalize conversation embedding metadata: %w", err)
 		}
@@ -478,9 +481,30 @@ func (s *Store) validateTQVectorStore(ctx context.Context, tq *storepkg.TQVector
 	return true, nil
 }
 
+// embeddingCountQuery counts the stored embeddings that have a vector: all
+// of them, less those without one. Each of the two counts reads an index,
+// the second an index of the rows without a vector alone, where counting the
+// rows that have a vector reads every vector.
+const embeddingCountQuery = `
+	SELECT (SELECT COUNT(*) FROM conv_turn_embeddings) -
+	       (SELECT COUNT(*) FROM conv_turn_embeddings WHERE embedding IS NULL)`
+
+// uncoveredTurnsQuery counts the turns without an embedding: those that have
+// none stored under their ID, and those that have one without a vector. Both
+// counts read indexes and no vector. The second starts from the index of the
+// embeddings without a vector, which are none unless something other than
+// sgrep wrote them.
+const uncoveredTurnsQuery = `
+	SELECT (SELECT COUNT(*) FROM conv_turns t
+	         WHERE NOT EXISTS (SELECT 1 FROM conv_turn_embeddings e WHERE e.turn_id = t.id)) +
+	       (SELECT COUNT(*) FROM conv_turn_embeddings e
+	         WHERE e.embedding IS NULL AND EXISTS (SELECT 1 FROM conv_turns t WHERE t.id = e.turn_id))`
+
+// turnEmbeddingCount returns how many stored embeddings have a vector. Every
+// search that loads the sidecar asks this.
 func (s *Store) turnEmbeddingCount(ctx context.Context) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conv_turn_embeddings WHERE embedding IS NOT NULL`).Scan(&count)
+	err := s.db.QueryRowContext(ctx, embeddingCountQuery).Scan(&count)
 	return count, err
 }
 
@@ -700,6 +724,9 @@ func (s *Store) initSchema() error {
 			turn_id TEXT PRIMARY KEY,
 			embedding F32_BLOB(768)
 		)`,
+		// The rows without a vector, which are none unless something other
+		// than sgrep wrote them; see turnEmbeddingCount.
+		`CREATE INDEX IF NOT EXISTS idx_turn_embeddings_unset ON conv_turn_embeddings(turn_id) WHERE embedding IS NULL`,
 		// Full-text search index
 		`CREATE VIRTUAL TABLE IF NOT EXISTS conv_turns_fts USING fts5(
 			user_content,
