@@ -94,39 +94,70 @@ func (p *PiMonoParser) Discover() ([]string, error) {
 
 // Parse reads a pi-mono session file and returns a session.
 func (p *PiMonoParser) Parse(sourcePath string) ([]*conv.Session, error) {
-	file, err := os.Open(sourcePath)
-	if err != nil {
-		return nil, err
+	return parseLines(p, sourcePath)
+}
+
+// piRecord is what the parser keeps of a line: the session's header or an
+// entry of its tree.
+type piRecord struct {
+	header *piSessionHeader
+
+	entryType  string
+	id         string
+	parentID   *string
+	timestamp  string
+	hasMessage bool
+	role       string
+	content    string // the text of the entry's message
+}
+
+func (p *PiMonoParser) decodeLine(line []byte) (any, int) {
+	var kind struct {
+		Type string `json:"type"`
 	}
-	defer func() { _ = file.Close() }()
+	if err := json.Unmarshal(line, &kind); err != nil {
+		return nil, 0
+	}
 
+	switch kind.Type {
+	case "session":
+		var parsed piSessionHeader
+		if err := json.Unmarshal(line, &parsed); err == nil && parsed.ID != "" {
+			return &piRecord{header: &parsed}, 160 + len(parsed.ID) + len(parsed.Timestamp) + len(parsed.CWD)
+		}
+	default:
+		var parsed piSessionEntry
+		if err := json.Unmarshal(line, &parsed); err == nil && parsed.ID != "" {
+			record := &piRecord{
+				entryType: parsed.Type,
+				id:        parsed.ID,
+				parentID:  parsed.ParentID,
+				timestamp: parsed.Timestamp,
+			}
+			if parsed.Message != nil {
+				record.hasMessage = true
+				record.role = parsed.Message.Role
+				record.content = extractPiMessageContent(parsed.Message.Content)
+			}
+			weight := 160 + len(record.entryType) + len(record.id) + len(record.timestamp) + len(record.role) + len(record.content)
+			if record.parentID != nil {
+				weight += len(*record.parentID)
+			}
+			return record, weight
+		}
+	}
+	return nil, 0
+}
+
+func (p *PiMonoParser) assemble(records []any, sourcePath string) ([]*conv.Session, error) {
 	var header *piSessionHeader
-	var entries []piSessionEntry
-
-	err = forEachJSONLLine(file, func(line []byte) error {
-		var kind struct {
-			Type string `json:"type"`
+	var entries []*piRecord
+	for _, record := range records {
+		if parsed := record.(*piRecord); parsed.header != nil {
+			header = parsed.header
+		} else {
+			entries = append(entries, parsed)
 		}
-		if err := json.Unmarshal(line, &kind); err != nil {
-			return nil
-		}
-
-		switch kind.Type {
-		case "session":
-			var parsed piSessionHeader
-			if err := json.Unmarshal(line, &parsed); err == nil && parsed.ID != "" {
-				header = &parsed
-			}
-		default:
-			var parsed piSessionEntry
-			if err := json.Unmarshal(line, &parsed); err == nil && parsed.ID != "" {
-				entries = append(entries, parsed)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	if header == nil {
 		return nil, nil
@@ -161,22 +192,22 @@ func (p *PiMonoParser) Parse(sourcePath string) ([]*conv.Session, error) {
 	return []*conv.Session{session}, nil
 }
 
-func extractPiLeafMessages(entries []piSessionEntry) ([]piTurnMessage, time.Time) {
+func extractPiLeafMessages(entries []*piRecord) ([]piTurnMessage, time.Time) {
 	if len(entries) == 0 {
 		return nil, time.Time{}
 	}
 
-	byID := make(map[string]piSessionEntry, len(entries))
+	byID := make(map[string]*piRecord, len(entries))
 	leafID := ""
 	for _, entry := range entries {
-		byID[entry.ID] = entry
-		leafID = entry.ID
+		byID[entry.id] = entry
+		leafID = entry.id
 	}
 	if leafID == "" {
 		return nil, time.Time{}
 	}
 
-	var path []piSessionEntry
+	var path []*piRecord
 	currentID := leafID
 	for currentID != "" {
 		entry, ok := byID[currentID]
@@ -184,10 +215,10 @@ func extractPiLeafMessages(entries []piSessionEntry) ([]piTurnMessage, time.Time
 			break
 		}
 		path = append(path, entry)
-		if entry.ParentID == nil || *entry.ParentID == "" {
+		if entry.parentID == nil || *entry.parentID == "" {
 			break
 		}
-		currentID = *entry.ParentID
+		currentID = *entry.parentID
 	}
 
 	for i, j := 0, len(path)-1; i < j; i, j = i+1, j-1 {
@@ -197,23 +228,23 @@ func extractPiLeafMessages(entries []piSessionEntry) ([]piTurnMessage, time.Time
 	var messages []piTurnMessage
 	var endedAt time.Time
 	for _, entry := range path {
-		ts, _ := parsePiTime(entry.Timestamp)
+		ts, _ := parsePiTime(entry.timestamp)
 		if !ts.IsZero() {
 			endedAt = ts
 		}
-		if entry.Type != "message" || entry.Message == nil {
+		if entry.entryType != "message" || !entry.hasMessage {
 			continue
 		}
 
-		content := extractPiMessageContent(entry.Message.Content)
+		content := entry.content
 		if content == "" {
 			continue
 		}
 
-		switch entry.Message.Role {
+		switch entry.role {
 		case "user", "assistant":
 			messages = append(messages, piTurnMessage{
-				role:      entry.Message.Role,
+				role:      entry.role,
 				content:   content,
 				timestamp: ts,
 			})

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -99,26 +99,59 @@ func (p *CodexParser) Discover() ([]string, error) {
 
 // Parse reads a Codex CLI JSONL file and returns sessions.
 func (p *CodexParser) Parse(sourcePath string) ([]*conv.Session, error) {
-	file, err := os.Open(sourcePath)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = file.Close() }()
+	return parseLines(p, sourcePath)
+}
 
-	var entries []codexEntry
-	err = forEachJSONLLine(file, func(line []byte) error {
-		var entry codexEntry
-		if err := json.Unmarshal(line, &entry); err == nil {
-			entries = append(entries, entry)
+// codexTurnMessage is a message of the conversation.
+type codexTurnMessage struct {
+	role      string
+	content   string
+	timestamp time.Time
+}
+
+// codexRecord is what the parser keeps of a line: the session's metadata or
+// a message.
+type codexRecord struct {
+	meta      *codexSessionMeta
+	message   codexTurnMessage
+	timestamp time.Time
+}
+
+func (p *CodexParser) decodeLine(line []byte) (any, int) {
+	var entry codexEntry
+	if err := json.Unmarshal(line, &entry); err != nil {
+		return nil, 0
+	}
+	ts, _ := time.Parse(time.RFC3339, entry.Timestamp)
+
+	switch entry.Type {
+	case "session_meta":
+		var meta codexSessionMeta
+		if err := json.Unmarshal(entry.Payload, &meta); err == nil {
+			weight := 160 + len(meta.ID) + len(meta.CWD) + len(meta.ModelProvider) + len(meta.Git.Branch) + len(meta.Git.CommitHash)
+			return &codexRecord{meta: &meta, timestamp: ts}, weight
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
 
+	case "message":
+		var msg codexMessage
+		if err := json.Unmarshal(entry.Payload, &msg); err == nil {
+			return &codexRecord{message: codexTurnMessage{msg.Role, msg.Content, ts}}, 96 + len(msg.Role) + len(msg.Content)
+		}
+	case "response_item":
+		var msg codexResponseMessage
+		if err := json.Unmarshal(entry.Payload, &msg); err == nil && msg.Type == "message" {
+			content := joinCodexContent(msg.Content)
+			if content != "" {
+				return &codexRecord{message: codexTurnMessage{msg.Role, content, ts}}, 96 + len(msg.Role) + len(content)
+			}
+		}
+	}
+	return nil, 0
+}
+
+func (p *CodexParser) assemble(records []any, sourcePath string) ([]*conv.Session, error) {
 	// Convert to session
-	session := p.entriesToSession(entries, sourcePath)
+	session := p.recordsToSession(records, sourcePath)
 	if session == nil || len(session.Turns) == 0 {
 		return nil, nil
 	}
@@ -126,61 +159,28 @@ func (p *CodexParser) Parse(sourcePath string) ([]*conv.Session, error) {
 	return []*conv.Session{session}, nil
 }
 
-// entriesToSession converts Codex entries to a Session.
-func (p *CodexParser) entriesToSession(entries []codexEntry, sourcePath string) *conv.Session {
-	if len(entries) == 0 {
-		return nil
-	}
-
+// recordsToSession converts the records of a Codex file to a Session.
+func (p *CodexParser) recordsToSession(records []any, sourcePath string) *conv.Session {
 	session := &conv.Session{
 		Agent:      conv.AgentCodexCLI,
 		SourcePath: sourcePath,
 	}
 
-	var messages []struct {
-		role      string
-		content   string
-		timestamp time.Time
-	}
+	var messages []codexTurnMessage
 
-	for _, entry := range entries {
-		ts, _ := time.Parse(time.RFC3339, entry.Timestamp)
-
-		switch entry.Type {
-		case "session_meta":
-			var meta codexSessionMeta
-			if err := json.Unmarshal(entry.Payload, &meta); err == nil {
-				session.ID = meta.ID
-				session.ProjectPath = meta.CWD
-				session.ProjectName = filepath.Base(meta.CWD)
-				session.GitBranch = meta.Git.Branch
-				session.GitCommit = meta.Git.CommitHash
-				session.AgentVersion = meta.ModelProvider
-				session.StartedAt = ts
-			}
-
-		case "message":
-			var msg codexMessage
-			if err := json.Unmarshal(entry.Payload, &msg); err == nil {
-				messages = append(messages, struct {
-					role      string
-					content   string
-					timestamp time.Time
-				}{msg.Role, msg.Content, ts})
-			}
-		case "response_item":
-			var msg codexResponseMessage
-			if err := json.Unmarshal(entry.Payload, &msg); err == nil && msg.Type == "message" {
-				content := joinCodexContent(msg.Content)
-				if content != "" {
-					messages = append(messages, struct {
-						role      string
-						content   string
-						timestamp time.Time
-					}{msg.Role, content, ts})
-				}
-			}
+	for _, record := range records {
+		entry := record.(*codexRecord)
+		if meta := entry.meta; meta != nil {
+			session.ID = meta.ID
+			session.ProjectPath = meta.CWD
+			session.ProjectName = filepath.Base(meta.CWD)
+			session.GitBranch = meta.Git.Branch
+			session.GitCommit = meta.Git.CommitHash
+			session.AgentVersion = meta.ModelProvider
+			session.StartedAt = entry.timestamp
+			continue
 		}
+		messages = append(messages, entry.message)
 	}
 
 	// Generate session ID from source path if not set
@@ -189,9 +189,10 @@ func (p *CodexParser) entriesToSession(entries []codexEntry, sourcePath string) 
 		session.ID = strings.TrimSuffix(session.ID, ".jsonl")
 	}
 
-	// Sort messages by timestamp
-	sort.Slice(messages, func(i, j int) bool {
-		return messages[i].timestamp.Before(messages[j].timestamp)
+	// Sort messages by timestamp. Messages of the same time stay in the
+	// order of their lines; see ClaudeParser.messagesToSession.
+	slices.SortStableFunc(messages, func(a, b codexTurnMessage) int {
+		return a.timestamp.Compare(b.timestamp)
 	})
 
 	// Group messages into turns

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -82,27 +82,82 @@ func (p *ClaudeParser) Discover() ([]string, error) {
 
 // Parse reads a Claude Code JSONL file and returns sessions.
 func (p *ClaudeParser) Parse(sourcePath string) ([]*conv.Session, error) {
-	file, err := os.Open(sourcePath)
-	if err != nil {
-		return nil, err
+	return parseLines(p, sourcePath)
+}
+
+// claudeRecord is what the parser keeps of a line that holds a message of
+// the conversation.
+type claudeRecord struct {
+	sessionID   string
+	timestamp   string
+	role        string
+	content     string // the text of the message
+	parentUUID  *string
+	isSidechain bool
+	version     string
+	cwd         string
+	gitBranch   string
+	gitCommit   string
+}
+
+// decodeLine keeps the lines that hold a message of the conversation with
+// text in it.
+//
+// A session's file holds far more than its conversation. Most lines are the
+// agent's own records, and some of those carry a message too: the copies of
+// what was sent to the model repeat the conversation's messages, without a
+// time and without the session's directory. The messages of the conversation
+// are the lines of type user and assistant. A line that names no type is
+// read by its role.
+//
+// Most messages hold no text: a call of a tool, its result, the model's
+// reasoning. There is nothing in them to search for, and a turn made of one
+// would be empty, so they are left out, and a prompt is paired with the first
+// text that answers it.
+func (p *ClaudeParser) decodeLine(line []byte) (any, int) {
+	var msg claudeMessage
+	if err := json.Unmarshal(line, &msg); err != nil {
+		// Skip malformed lines
+		return nil, 0
 	}
-	defer func() { _ = file.Close() }()
+	switch msg.Type {
+	case "user", "assistant", "":
+	default:
+		return nil, 0
+	}
+	if msg.Message.Role != "user" && msg.Message.Role != "assistant" {
+		return nil, 0
+	}
+	content := extractContent(msg.Message.Content)
+	if strings.TrimSpace(content) == "" {
+		return nil, 0
+	}
+	record := &claudeRecord{
+		sessionID:   msg.SessionID,
+		timestamp:   msg.Timestamp,
+		role:        msg.Message.Role,
+		content:     content,
+		parentUUID:  msg.ParentUUID,
+		isSidechain: msg.IsSidechain,
+		version:     msg.Version,
+		cwd:         msg.CWD,
+		gitBranch:   msg.GitBranch,
+		gitCommit:   msg.GitCommit,
+	}
+	weight := 160 + len(record.sessionID) + len(record.timestamp) + len(record.role) + len(record.content) +
+		len(record.version) + len(record.cwd) + len(record.gitBranch) + len(record.gitCommit)
+	if record.parentUUID != nil {
+		weight += len(*record.parentUUID)
+	}
+	return record, weight
+}
 
+func (p *ClaudeParser) assemble(records []any, sourcePath string) ([]*conv.Session, error) {
 	// Group messages by session ID
-	sessionMessages := make(map[string][]claudeMessage)
-
-	err = forEachJSONLLine(file, func(line []byte) error {
-		var msg claudeMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			// Skip malformed lines
-			return nil
-		}
-
-		sessionMessages[msg.SessionID] = append(sessionMessages[msg.SessionID], msg)
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	sessionMessages := make(map[string][]*claudeRecord)
+	for _, record := range records {
+		msg := record.(*claudeRecord)
+		sessionMessages[msg.sessionID] = append(sessionMessages[msg.sessionID], msg)
 	}
 
 	// Convert to sessions
@@ -117,15 +172,20 @@ func (p *ClaudeParser) Parse(sourcePath string) ([]*conv.Session, error) {
 	return sessions, nil
 }
 
-// messagesToSession converts Claude messages to a Session.
-func (p *ClaudeParser) messagesToSession(sessionID string, messages []claudeMessage, sourcePath string) *conv.Session {
+// messagesToSession converts Claude messages to a Session. It orders the
+// messages, which are its own to order.
+func (p *ClaudeParser) messagesToSession(sessionID string, messages []*claudeRecord, sourcePath string) *conv.Session {
 	if len(messages) == 0 {
 		return nil
 	}
 
-	// Sort messages by timestamp
-	sort.Slice(messages, func(i, j int) bool {
-		return messages[i].Timestamp < messages[j].Timestamp
+	// Sort messages by timestamp. Messages of the same time stay in the
+	// order of their lines, which is the order they were written in: many
+	// are of the same time, and any other order among them would depend on
+	// how many messages there are, so that a session's turns would change
+	// places each time its file grew.
+	slices.SortStableFunc(messages, func(a, b *claudeRecord) int {
+		return strings.Compare(a.timestamp, b.timestamp)
 	})
 
 	// Extract session metadata from first message
@@ -133,21 +193,21 @@ func (p *ClaudeParser) messagesToSession(sessionID string, messages []claudeMess
 	session := &conv.Session{
 		ID:           sessionID,
 		Agent:        conv.AgentClaudeCode,
-		AgentVersion: firstMsg.Version,
+		AgentVersion: firstMsg.version,
 		SourcePath:   sourcePath,
-		ProjectPath:  firstMsg.CWD,
-		ProjectName:  filepath.Base(firstMsg.CWD),
-		GitBranch:    firstMsg.GitBranch,
-		GitCommit:    firstMsg.GitCommit,
+		ProjectPath:  firstMsg.cwd,
+		ProjectName:  filepath.Base(firstMsg.cwd),
+		GitBranch:    firstMsg.gitBranch,
+		GitCommit:    firstMsg.gitCommit,
 	}
 
 	// Parse timestamps
-	if ts, err := time.Parse(time.RFC3339, firstMsg.Timestamp); err == nil {
+	if ts, err := time.Parse(time.RFC3339, firstMsg.timestamp); err == nil {
 		session.StartedAt = ts
 	}
 	if len(messages) > 0 {
 		lastMsg := messages[len(messages)-1]
-		if ts, err := time.Parse(time.RFC3339, lastMsg.Timestamp); err == nil {
+		if ts, err := time.Parse(time.RFC3339, lastMsg.timestamp); err == nil {
 			session.EndedAt = ts
 		}
 	}
@@ -157,9 +217,9 @@ func (p *ClaudeParser) messagesToSession(sessionID string, messages []claudeMess
 	turnIndex := 0
 
 	for _, msg := range messages {
-		content := extractContent(msg.Message.Content)
+		content := msg.content
 
-		switch msg.Message.Role {
+		switch msg.role {
 		case "user":
 			// Start a new turn
 			if currentTurn != nil && currentTurn.UserContent != "" {
@@ -171,11 +231,11 @@ func (p *ClaudeParser) messagesToSession(sessionID string, messages []claudeMess
 				Index:       turnIndex,
 				UserContent: content,
 			}
-			if msg.ParentUUID != nil {
-				currentTurn.ParentUUID = *msg.ParentUUID
+			if msg.parentUUID != nil {
+				currentTurn.ParentUUID = *msg.parentUUID
 			}
-			currentTurn.IsSidechain = msg.IsSidechain
-			if ts, err := time.Parse(time.RFC3339, msg.Timestamp); err == nil {
+			currentTurn.IsSidechain = msg.isSidechain
+			if ts, err := time.Parse(time.RFC3339, msg.timestamp); err == nil {
 				currentTurn.Timestamp = ts
 			}
 
