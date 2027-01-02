@@ -67,10 +67,11 @@ type Store struct {
 	covered           bool
 	coveredGeneration int64
 
-	// Recall index file, mapped on first use; see recall_index.go.
-	recallPath string
-	recallMu   sync.RWMutex
-	recall     *recallIndex
+	// Recall index, mapped on first use; see recall_index.go.
+	recallPath    string
+	recallMu      sync.RWMutex
+	recall        *recallIndex
+	recallDerived int // recall indexes this store derived from the previous one
 
 	// What this store holds of the sessions it indexed last; see
 	// store_sessions.go.

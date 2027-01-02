@@ -121,8 +121,10 @@ func TestIndexingFromRememberedSessionsStoresWhatReadingThemBackStores(t *testin
 		}
 	}
 
-	// checkDerived compares the sidecar of a store with the one a rebuild
-	// from every embedding gives.
+	queries := [][]string{recallQueryTerms("deploy release"), recallQueryTerms("cache parser schema"), recallQueryTerms("budget")}
+	roots := [][]string{nil, {"/repo/a"}, {"/repo/b"}}
+	// checkDerived compares the sidecar and the recall index of a store
+	// with those a rebuild from every row gives.
 	checkDerived := func(round int, store *Store) {
 		t.Helper()
 		if _, err := store.RebuildTQVectorStore(ctx); err != nil && !strings.Contains(err.Error(), "have no embedding") {
@@ -135,6 +137,37 @@ func TestIndexingFromRememberedSessionsStoresWhatReadingThemBackStores(t *testin
 			}
 			if !bytes.Equal(got, want) {
 				t.Fatalf("round %d: the sidecar differs from a rebuild from every embedding", round)
+			}
+		}
+		if _, err := store.RefreshRecallIndex(ctx); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		generation, err := store.ConversationGeneration(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		derived, err := openRecallIndex(store.recallPath)
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		defer func() { _ = derived.close() }()
+		if derived.generation != generation {
+			t.Fatalf("round %d: the recall index is of generation %d, the store of %d", round, derived.generation, generation)
+		}
+		full := fullRecallIndex(t, store, generation)
+		for _, terms := range queries {
+			for _, within := range roots {
+				got, err := derived.search(terms, within, 50)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := full.search(terms, within, 50)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if a, b := describeRecallHits(derived, got), describeRecallHits(full, want); !reflect.DeepEqual(a, b) {
+					t.Fatalf("round %d: %v within %v:\n got %+v\nwant %+v", round, terms, within, a, b)
+				}
 			}
 		}
 	}
