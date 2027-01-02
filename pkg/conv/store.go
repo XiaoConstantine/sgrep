@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -42,19 +43,44 @@ type Store struct {
 	dbPath string
 	dims   int
 
-	tqPath         string
-	tqMu           sync.RWMutex
-	tq             *storepkg.TQVectorStore
-	tqGeneration   int64
-	tqLoadMu       sync.Mutex
-	tqDeferred     bool   // a read-only store loads the sidecar on its first vector search
-	afterTQPublish func() // test hook after rename and before metadata certification
-	afterTQScore   func() // test hook after TQ scoring and before SQL hydration
+	tqPath       string
+	tqMu         sync.RWMutex
+	tq           *storepkg.TQVectorStore
+	tqGeneration int64
+	// tqBase is the sidecar this store last knew to hold the embeddings of
+	// generation tqBaseGeneration, kept mapped after a write made it stale:
+	// the next sidecar is made from it and from what this store wrote since.
+	tqBase           *storepkg.TQVectorStore
+	tqBaseGeneration int64
+	tqDerived        int // sidecars this store made from an earlier one
+	tqLoadMu         sync.Mutex
+	tqDeferred       bool   // a read-only store loads the sidecar on its first vector search
+	afterTQPublish   func() // test hook after rename and before metadata certification
+	afterTQScore     func() // test hook after TQ scoring and before SQL hydration
+
+	// This store's committed writes; see store_changes.go.
+	writeMu      sync.Mutex
+	writes       []storeWrite
+	writeEntries int
+	// covered is set when every stored turn had an embedding, and the
+	// embedding format was recorded, at generation coveredGeneration.
+	covered           bool
+	coveredGeneration int64
 
 	// Recall index file, mapped on first use; see recall_index.go.
 	recallPath string
 	recallMu   sync.RWMutex
 	recall     *recallIndex
+
+	// What this store holds of the sessions it indexed last; see
+	// store_sessions.go.
+	sessionMu     sync.Mutex
+	sessions      map[string]*rememberedSession
+	sessionTurns  int    // the turns of sessions
+	sessionBudget int    // the most turns to remember; zero for maxRememberedTurns
+	sessionClock  uint64 // counts uses, for rememberedSession.used
+	sessionReads  int    // sessions read back to index them
+	sessionReuses int    // sessions indexed from what was remembered of them
 }
 
 type tqVectorMetadata struct {
@@ -209,9 +235,55 @@ func (s *Store) validateEmbeddingFormat() error {
 	return nil
 }
 
+// finalizeEmbeddingFormat records the embedding format once every stored turn
+// has an embedding, and fails while one has none.
+//
+// Finding a turn without an embedding reads every stored embedding. When it
+// found none at an earlier generation, and each write since was this store's
+// and left no turn without one, none is missing now either, so the check is
+// not repeated.
 func (s *Store) finalizeEmbeddingFormat(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var generation int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM conv_metadata WHERE key = ?), 0)
+	`, convTQVectorGenerationKey).Scan(&generation); err != nil {
+		return fmt.Errorf("verify conversation embedding coverage: %w", err)
+	}
+	s.writeMu.Lock()
+	covered, coveredGeneration := s.covered, s.coveredGeneration
+	s.writeMu.Unlock()
+	if covered {
+		if writes, ok := s.writesBetween(coveredGeneration, generation); ok {
+			kept := true
+			for _, write := range writes {
+				kept = kept && !write.uncovered
+			}
+			// A writer that does not advance the generation is not in the
+			// record. Where each turn has one embedding, as this version
+			// stores them, the two counts tell of an embedding that went
+			// that way; the database keeps both in an index.
+			var turns, embeddings int
+			if kept {
+				if err := tx.QueryRowContext(ctx, `
+					SELECT (SELECT COUNT(*) FROM conv_turns), (SELECT COUNT(*) FROM conv_turn_embeddings)
+				`).Scan(&turns, &embeddings); err != nil {
+					return fmt.Errorf("verify conversation embedding coverage: %w", err)
+				}
+			}
+			if kept && turns == embeddings {
+				s.setCovered(true, generation)
+				return nil
+			}
+		}
+	}
+
 	var missing int
-	if err := s.db.QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM conv_turns t
 		LEFT JOIN conv_turn_embeddings e ON e.turn_id = t.id
@@ -220,13 +292,9 @@ func (s *Store) finalizeEmbeddingFormat(ctx context.Context) error {
 		return fmt.Errorf("verify conversation embedding coverage: %w", err)
 	}
 	if missing != 0 {
+		s.setCovered(false, 0)
 		return fmt.Errorf("conversation embedding rebuild incomplete: %d turns have no embedding", missing)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	for key, value := range map[string]int{
 		convEmbeddingFormatVersionKey: modelcfg.EmbeddingFormatVersion,
 		convEmbeddingContextTokensKey: modelcfg.ConversationContextTokens(),
@@ -235,7 +303,17 @@ func (s *Store) finalizeEmbeddingFormat(ctx context.Context) error {
 			return fmt.Errorf("finalize conversation embedding metadata: %w", err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.setCovered(true, generation)
+	return nil
+}
+
+func (s *Store) setCovered(covered bool, generation int64) {
+	s.writeMu.Lock()
+	s.covered, s.coveredGeneration = covered, generation
+	s.writeMu.Unlock()
 }
 
 func appendDSNParam(dsn, key, value string) string {
@@ -249,14 +327,19 @@ func appendDSNParam(dsn, key, value string) string {
 // Close closes the store.
 func (s *Store) Close() error {
 	s.tqMu.Lock()
-	tq := s.tq
-	s.tq = nil
-	s.tqGeneration = 0
+	tq, base := s.tq, s.tqBase
+	s.tq, s.tqBase = nil, nil
+	s.tqGeneration, s.tqBaseGeneration = 0, 0
 	s.tqMu.Unlock()
 
 	var err error
 	if tq != nil {
 		err = tq.Close()
+	}
+	if base != nil {
+		if closeErr := base.Close(); err == nil {
+			err = closeErr
+		}
 	}
 	s.recallMu.Lock()
 	if s.recall != nil {
@@ -356,6 +439,7 @@ func (s *Store) loadTQIfAvailable(ctx context.Context) error {
 	old := s.tq
 	s.tq = tq
 	s.tqGeneration = metadata.sidecarGeneration
+	s.dropTQBaseLocked()
 	s.tqMu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -470,6 +554,16 @@ func bumpTQVectorGeneration(ctx context.Context, exec sqlExecutor) error {
 	return err
 }
 
+// bumpGeneration advances the conversation generation in tx and returns it.
+func bumpGeneration(ctx context.Context, tx *sql.Tx) (int64, error) {
+	if err := bumpTQVectorGeneration(ctx, tx); err != nil {
+		return 0, err
+	}
+	var generation int64
+	err := tx.QueryRowContext(ctx, `SELECT CAST(value AS INTEGER) FROM conv_metadata WHERE key = ?`, convTQVectorGenerationKey).Scan(&generation)
+	return generation, err
+}
+
 func (s *Store) markTQVectorSidecarClean(ctx context.Context, generation int64, count int, sidecarSHA256 string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -527,6 +621,27 @@ func (s *Store) closeTQLocked() error {
 	s.tq = nil
 	s.tqGeneration = 0
 	return err
+}
+
+// retireTQLocked takes the loaded sidecar out of use after a write of this
+// store made it stale, and keeps it as the base of the next one.
+func (s *Store) retireTQLocked() {
+	if s.tq == nil {
+		return
+	}
+	if s.tqBase != nil {
+		_ = s.tqBase.Close()
+	}
+	s.tqBase, s.tqBaseGeneration = s.tq, s.tqGeneration
+	s.tq, s.tqGeneration = nil, 0
+}
+
+// dropTQBaseLocked releases the sidecar kept as a base.
+func (s *Store) dropTQBaseLocked() {
+	if s.tqBase != nil {
+		_ = s.tqBase.Close()
+	}
+	s.tqBase, s.tqBaseGeneration = nil, 0
 }
 
 // initSchema creates the database schema.
@@ -629,8 +744,16 @@ func (s *Store) initSchema() error {
 	_ = s.db.QueryRow(`SELECT CAST(value AS INTEGER) FROM conv_metadata WHERE key = ?`, convEmbeddingFormatVersionKey).Scan(&embeddingVersion)
 	_ = s.db.QueryRow(`SELECT CAST(value AS INTEGER) FROM conv_metadata WHERE key = ?`, convEmbeddingContextTokensKey).Scan(&embeddingContext)
 	if embeddingVersion != modelcfg.EmbeddingFormatVersion || embeddingContext != modelcfg.ConversationContextTokens() {
-		if _, err := s.db.Exec(`DELETE FROM conv_turn_embeddings`); err != nil {
+		cleared, err := s.db.Exec(`DELETE FROM conv_turn_embeddings`)
+		if err != nil {
 			return fmt.Errorf("clear incompatible conversation embeddings: %w", err)
+		}
+		// Embeddings that go are a write: another store that is open must
+		// not take its record of its own writes for all that happened.
+		if removed, err := cleared.RowsAffected(); err != nil || removed > 0 {
+			if err := bumpTQVectorGeneration(context.Background(), s.db); err != nil {
+				return fmt.Errorf("clear incompatible conversation embeddings: %w", err)
+			}
 		}
 		_ = os.Remove(s.tqPath)
 		var turnCount int
@@ -775,52 +898,99 @@ func (s *Store) StoreSession(ctx context.Context, session *Session) error {
 		return fmt.Errorf("failed to upsert session: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM conv_turn_embeddings
-		WHERE EXISTS (
-			SELECT 1 FROM conv_turns t
-			WHERE t.session_id = ?
-			  AND (
-				conv_turn_embeddings.turn_id = t.id
-				OR substr(conv_turn_embeddings.turn_id, 1, length(t.id) + 1) = t.id || ':'
-			  )
-		)
-	`, session.ID); err != nil {
+	if err := deleteSessionEmbeddings(ctx, tx, session.ID); err != nil {
 		return fmt.Errorf("delete stale conversation embeddings: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM conv_turns WHERE session_id = ?`, session.ID); err != nil {
 		return fmt.Errorf("delete old conversation turns: %w", err)
 	}
 
-	for _, turn := range session.Turns {
-		turnID := fmt.Sprintf("%s:%d", session.ID, turn.Index)
-		combinedContent := fmt.Sprintf("USER: %s\n\nASSISTANT: %s", turn.UserContent, turn.AssistContent)
-		codeLangsJSON := ""
-		if len(turn.CodeLangs) > 0 {
-			data, _ := json.Marshal(turn.CodeLangs)
-			codeLangsJSON = string(data)
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO conv_turns (
-				id, session_id, turn_index, user_content, assistant_content,
-				combined_content, timestamp, has_code, code_langs, parent_uuid,
-				is_sidechain
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, turnID, session.ID, turn.Index, turn.UserContent, turn.AssistContent,
-			combinedContent, turn.Timestamp, turn.HasCode, codeLangsJSON,
-			turn.ParentUUID, turn.IsSidechain); err != nil {
+	for i := range session.Turns {
+		if err := insertTurn(ctx, tx, session.ID, &session.Turns[i]); err != nil {
 			return fmt.Errorf("failed to insert turn: %w", err)
 		}
 	}
-	if err := bumpTQVectorGeneration(ctx, tx); err != nil {
+	generation, err := bumpGeneration(ctx, tx)
+	if err != nil {
 		return fmt.Errorf("mark conversation snapshot changed: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	committed = true
-	_ = s.closeTQLocked()
+	s.retireTQLocked()
+	s.recordWrite(storeWrite{
+		generation: generation,
+		sessions:   []string{session.ID},
+		embeddings: []string{session.ID + ":"},
+		uncovered:  len(session.Turns) > 0,
+	})
 	return nil
+}
+
+// upsertSession stores a session's row with metadata, the JSON that holds its
+// content hash.
+func upsertSession(ctx context.Context, exec sqlExecutor, session *Session, metadata string) error {
+	_, err := exec.ExecContext(ctx, `
+		INSERT INTO conv_sessions (
+			id, agent, agent_version, source_path, project_path, project_name,
+			git_branch, git_commit, started_at, ended_at, total_turns, total_tokens,
+			metadata, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(id) DO UPDATE SET
+			agent=excluded.agent, agent_version=excluded.agent_version,
+			source_path=excluded.source_path, project_path=excluded.project_path,
+			project_name=excluded.project_name, git_branch=excluded.git_branch,
+			git_commit=excluded.git_commit, started_at=excluded.started_at,
+			ended_at=excluded.ended_at, total_turns=excluded.total_turns,
+			total_tokens=excluded.total_tokens, metadata=excluded.metadata,
+			updated_at=CURRENT_TIMESTAMP
+	`, session.ID, session.Agent, session.AgentVersion, session.SourcePath,
+		session.ProjectPath, session.ProjectName, session.GitBranch, session.GitCommit,
+		session.StartedAt, session.EndedAt, len(session.Turns), session.TotalTokens,
+		metadata)
+	return err
+}
+
+// deleteSessionEmbeddings removes the embeddings of a session's stored turns:
+// each turn's own, and those that older versions stored for chunks of it under
+// the turn's ID followed by a colon. It finds them through the index on the
+// embedding's turn ID, one turn at a time, so its cost grows with the session
+// and not with the history.
+func deleteSessionEmbeddings(ctx context.Context, exec sqlExecutor, sessionID string) error {
+	if _, err := exec.ExecContext(ctx, `
+		DELETE FROM conv_turn_embeddings
+		WHERE turn_id IN (SELECT id FROM conv_turns WHERE session_id = ?)
+	`, sessionID); err != nil {
+		return err
+	}
+	_, err := deleteChunkEmbeddings(ctx, exec, sessionID)
+	return err
+}
+
+// deleteChunkEmbeddings removes the embeddings stored for chunks of a
+// session's turns, whose IDs are the turn's ID, a colon and the chunk. It
+// returns how many it removed, or -1 when the driver does not say.
+func deleteChunkEmbeddings(ctx context.Context, exec sqlExecutor, sessionID string) (int64, error) {
+	// A semicolon is the character after a colon, so the range holds exactly
+	// the IDs that start with the turn's ID and a colon.
+	result, err := exec.ExecContext(ctx, `
+		DELETE FROM conv_turn_embeddings
+		WHERE rowid IN (
+			SELECT e.rowid
+			FROM conv_turns t
+			JOIN conv_turn_embeddings e ON e.turn_id >= t.id || ':' AND e.turn_id < t.id || ';'
+			WHERE t.session_id = ?
+		)
+	`, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	removed, err := result.RowsAffected()
+	if err != nil {
+		return -1, nil
+	}
+	return removed, nil
 }
 
 // ReplaceSessionWithEmbeddings atomically publishes a complete session snapshot.
@@ -858,73 +1028,24 @@ func (s *Store) ReplaceSessionWithEmbeddings(ctx context.Context, session *Sessi
 		}
 	}()
 
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO conv_sessions (
-			id, agent, agent_version, source_path, project_path, project_name,
-			git_branch, git_commit, started_at, ended_at, total_turns, total_tokens,
-			metadata, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(id) DO UPDATE SET
-			agent=excluded.agent, agent_version=excluded.agent_version,
-			source_path=excluded.source_path, project_path=excluded.project_path,
-			project_name=excluded.project_name, git_branch=excluded.git_branch,
-			git_commit=excluded.git_commit, started_at=excluded.started_at,
-			ended_at=excluded.ended_at, total_turns=excluded.total_turns,
-			total_tokens=excluded.total_tokens, metadata=excluded.metadata,
-			updated_at=CURRENT_TIMESTAMP
-	`, session.ID, session.Agent, session.AgentVersion, session.SourcePath,
-		session.ProjectPath, session.ProjectName, session.GitBranch, session.GitCommit,
-		session.StartedAt, session.EndedAt, len(session.Turns), session.TotalTokens,
-		string(metadata))
-	if err != nil {
+	if err := upsertSession(ctx, tx, session, string(metadata)); err != nil {
 		return fmt.Errorf("upsert conversation session: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM conv_turn_embeddings
-		WHERE EXISTS (
-			SELECT 1 FROM conv_turns t
-			WHERE t.session_id = ?
-			  AND (
-				conv_turn_embeddings.turn_id = t.id
-				OR substr(conv_turn_embeddings.turn_id, 1, length(t.id) + 1) = t.id || ':'
-			  )
-		)
-	`, session.ID); err != nil {
+	if err := deleteSessionEmbeddings(ctx, tx, session.ID); err != nil {
 		return fmt.Errorf("delete old conversation embeddings: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM conv_turns WHERE session_id = ?`, session.ID); err != nil {
 		return fmt.Errorf("delete old conversation turns: %w", err)
 	}
 
-	for _, turn := range session.Turns {
-		turnID := fmt.Sprintf("%s:%d", session.ID, turn.Index)
-		combinedContent := fmt.Sprintf("USER: %s\n\nASSISTANT: %s", turn.UserContent, turn.AssistContent)
-		codeLangsJSON := ""
-		if len(turn.CodeLangs) > 0 {
-			data, _ := json.Marshal(turn.CodeLangs)
-			codeLangsJSON = string(data)
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO conv_turns (
-				id, session_id, turn_index, user_content, assistant_content,
-				combined_content, timestamp, has_code, code_langs, parent_uuid,
-				is_sidechain
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, turnID, session.ID, turn.Index, turn.UserContent, turn.AssistContent,
-			combinedContent, turn.Timestamp, turn.HasCode, codeLangsJSON,
-			turn.ParentUUID, turn.IsSidechain); err != nil {
+	for i := range session.Turns {
+		if err := insertTurn(ctx, tx, session.ID, &session.Turns[i]); err != nil {
 			return fmt.Errorf("insert conversation turn: %w", err)
 		}
 	}
 
-	var embeddingSQL string
-	if sqliteDriverName == "libsql" {
-		embeddingSQL = `INSERT INTO conv_turn_embeddings (turn_id, embedding) VALUES (?, vector32(?))`
-	} else {
-		embeddingSQL = `INSERT INTO conv_turn_embeddings (turn_id, embedding) VALUES (?, ?)`
-	}
-	stmt, err := tx.PrepareContext(ctx, embeddingSQL)
+	stmt, err := tx.PrepareContext(ctx, turnEmbeddingInsertSQL())
 	if err != nil {
 		return err
 	}
@@ -934,15 +1055,241 @@ func (s *Store) ReplaceSessionWithEmbeddings(ctx context.Context, session *Sessi
 			return fmt.Errorf("insert conversation embedding for %s: %w", turnID, err)
 		}
 	}
-	if err := bumpTQVectorGeneration(ctx, tx); err != nil {
+	generation, err := bumpGeneration(ctx, tx)
+	if err != nil {
 		return fmt.Errorf("mark conversation TQ-MSE vectors stale: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	committed = true
-	_ = s.closeTQLocked()
+	s.retireTQLocked()
+	// Every turn has an embedding when the given IDs are those of the turns.
+	given := make(map[string]struct{}, len(turnIDs))
+	for _, turnID := range turnIDs {
+		given[turnID] = struct{}{}
+	}
+	uncovered := len(given) != len(session.Turns)
+	for i := range session.Turns {
+		if _, ok := given[session.ID+":"+strconv.Itoa(session.Turns[i].Index)]; !ok {
+			uncovered = true
+		}
+	}
+	s.recordWrite(storeWrite{
+		generation: generation,
+		sessions:   []string{session.ID},
+		embeddings: append([]string{session.ID + ":"}, turnIDs...),
+		uncovered:  uncovered,
+	})
 	return nil
+}
+
+// errSessionChangedWhileIndexing reports that the store changed after a
+// session's stored turns were read, so what was planned from them may be wrong.
+var errSessionChangedWhileIndexing = errors.New("conversation store changed while a session was indexed")
+
+// sessionChange says how a parsed session differs from its stored turns. Its
+// positions are positions in the session's turns.
+type sessionChange struct {
+	generation int64 // the generation the stored turns were read at
+	removed    []int // indexes of stored turns the session no longer has
+	added      []int // turns that are not stored
+	rewritten  []int // stored turns whose prompt or assistant message changed
+	retouched  []int // stored turns that changed in other columns only
+
+	// stored is what the store held of the session when the change was
+	// taken, and turns what it holds of the session's turns once the change
+	// is written. Without them the store assumes nothing about the session.
+	stored *sessionState
+	turns  map[int]turnState
+}
+
+// turnCodeLangs returns the stored form of a turn's code languages.
+func turnCodeLangs(turn *Turn) string {
+	if len(turn.CodeLangs) == 0 {
+		return ""
+	}
+	data, _ := json.Marshal(turn.CodeLangs)
+	return string(data)
+}
+
+// UpdateSessionWithEmbeddings publishes a session snapshot by writing only
+// what change lists: it leaves the turns that are stored as the session has
+// them, with their embeddings, as they are. embeddings holds the vector of
+// each turn in turnIDs, which must cover the added and rewritten turns. It
+// returns errSessionChangedWhileIndexing, and writes nothing, when the store
+// is no longer at the generation change was made from.
+//
+// The generation advances when the snapshot changes a turn, an embedding or
+// the session's project, which is all that the files derived from the store
+// read. A snapshot that changes none of them, as one does whose file gained
+// lines that are not messages, leaves the generation and those files as they
+// are.
+func (s *Store) UpdateSessionWithEmbeddings(ctx context.Context, session *Session, change sessionChange, turnIDs []string, embeddings [][]float32, contentHash string) error {
+	if len(turnIDs) != len(embeddings) {
+		return fmt.Errorf("turnIDs and embeddings length mismatch")
+	}
+	for i, embedding := range embeddings {
+		if len(embedding) != s.dims {
+			return fmt.Errorf("embedding for %s has %d dimensions, want %d", turnIDs[i], len(embedding), s.dims)
+		}
+	}
+	embedded := make(map[string]struct{}, len(turnIDs))
+	for _, turnID := range turnIDs {
+		embedded[turnID] = struct{}{}
+	}
+	turnID := func(index int) string { return session.ID + ":" + strconv.Itoa(index) }
+	for _, positions := range [][]int{change.added, change.rewritten} {
+		for _, position := range positions {
+			if _, ok := embedded[turnID(session.Turns[position].Index)]; !ok {
+				return fmt.Errorf("turn %s changed but has no embedding", turnID(session.Turns[position].Index))
+			}
+		}
+	}
+	metadata, err := json.Marshal(map[string]string{"content_hash": contentHash})
+	if err != nil {
+		return err
+	}
+
+	s.tqMu.Lock()
+	defer s.tqMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	// The first statement writes, so the transaction holds the write lock
+	// before it reads the generation.
+	if err := upsertSession(ctx, tx, session, string(metadata)); err != nil {
+		return fmt.Errorf("upsert conversation session: %w", err)
+	}
+	var generation int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM conv_metadata WHERE key = ?), 0)
+	`, convTQVectorGenerationKey).Scan(&generation); err != nil {
+		return err
+	}
+	if generation != change.generation {
+		return errSessionChangedWhileIndexing
+	}
+
+	// Embeddings that older versions stored for chunks of this session's
+	// turns go, as they do when the session is replaced whole. A session
+	// whose embeddings are known to be its turns' own has none to look for.
+	changed := append([]string(nil), turnIDs...)
+	clean := change.stored != nil && change.stored.clean
+	if !clean {
+		chunks, err := deleteChunkEmbeddings(ctx, tx, session.ID)
+		if err != nil {
+			return fmt.Errorf("delete old conversation chunk embeddings: %w", err)
+		}
+		if chunks != 0 {
+			changed = append(changed, session.ID+":")
+		}
+	}
+	for _, index := range change.removed {
+		id := turnID(index)
+		changed = append(changed, id)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM conv_turn_embeddings WHERE turn_id = ?`, id); err != nil {
+			return fmt.Errorf("delete old conversation embedding: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM conv_turns WHERE id = ?`, id); err != nil {
+			return fmt.Errorf("delete old conversation turn: %w", err)
+		}
+	}
+	for _, position := range change.rewritten {
+		turn := &session.Turns[position]
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE conv_turns SET
+				user_content=?, assistant_content=?, combined_content=?, timestamp=?,
+				has_code=?, code_langs=?, parent_uuid=?, is_sidechain=?
+			WHERE id=?
+		`, turn.UserContent, turn.AssistContent, turnCombinedContent(turn), turn.Timestamp,
+			turn.HasCode, turnCodeLangs(turn), turn.ParentUUID, turn.IsSidechain, turnID(turn.Index)); err != nil {
+			return fmt.Errorf("update conversation turn: %w", err)
+		}
+	}
+	for _, position := range change.retouched {
+		turn := &session.Turns[position]
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE conv_turns SET timestamp=?, has_code=?, code_langs=?, parent_uuid=?, is_sidechain=?
+			WHERE id=?
+		`, turn.Timestamp, turn.HasCode, turnCodeLangs(turn), turn.ParentUUID, turn.IsSidechain, turnID(turn.Index)); err != nil {
+			return fmt.Errorf("update conversation turn: %w", err)
+		}
+	}
+	for _, position := range change.added {
+		if err := insertTurn(ctx, tx, session.ID, &session.Turns[position]); err != nil {
+			return fmt.Errorf("insert conversation turn: %w", err)
+		}
+	}
+	for i, id := range turnIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM conv_turn_embeddings WHERE turn_id = ?`, id); err != nil {
+			return fmt.Errorf("delete old conversation embedding: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, turnEmbeddingInsertSQL(), id, float32ToBlob(embeddings[i])); err != nil {
+			return fmt.Errorf("insert conversation embedding for %s: %w", id, err)
+		}
+	}
+	rowOnly := change.stored != nil && change.stored.project == session.ProjectPath && len(changed) == 0 &&
+		len(change.removed)+len(change.added)+len(change.rewritten)+len(change.retouched) == 0
+	if !rowOnly {
+		generation, err = bumpGeneration(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("mark conversation TQ-MSE vectors stale: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	if !rowOnly {
+		s.retireTQLocked()
+		// The turns left as they were keep their embeddings, and every
+		// other turn was given one, so no turn lost its embedding.
+		s.recordWrite(storeWrite{generation: generation, sessions: []string{session.ID}, embeddings: changed})
+	}
+	// The session is now what was known of it with the change applied.
+	var state *sessionState
+	if clean && change.turns != nil {
+		state = &sessionState{generation: generation, metadata: string(metadata), project: session.ProjectPath, turns: change.turns, clean: true}
+	}
+	s.rememberSession(session.ID, state)
+	return nil
+}
+
+// turnCombinedContent is the text stored in a turn's combined_content column.
+func turnCombinedContent(turn *Turn) string {
+	return fmt.Sprintf("USER: %s\n\nASSISTANT: %s", turn.UserContent, turn.AssistContent)
+}
+
+// insertTurn stores one turn of a session.
+func insertTurn(ctx context.Context, exec sqlExecutor, sessionID string, turn *Turn) error {
+	_, err := exec.ExecContext(ctx, `
+		INSERT INTO conv_turns (
+			id, session_id, turn_index, user_content, assistant_content,
+			combined_content, timestamp, has_code, code_langs, parent_uuid,
+			is_sidechain
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sessionID+":"+strconv.Itoa(turn.Index), sessionID, turn.Index, turn.UserContent, turn.AssistContent,
+		turnCombinedContent(turn), turn.Timestamp, turn.HasCode, turnCodeLangs(turn),
+		turn.ParentUUID, turn.IsSidechain)
+	return err
+}
+
+// turnEmbeddingInsertSQL is the statement that stores a turn's embedding.
+func turnEmbeddingInsertSQL() string {
+	if sqliteDriverName == "libsql" {
+		return `INSERT INTO conv_turn_embeddings (turn_id, embedding) VALUES (?, vector32(?))`
+	}
+	return `INSERT INTO conv_turn_embeddings (turn_id, embedding) VALUES (?, ?)`
 }
 
 // StoreTurnEmbedding stores an embedding for a turn.
@@ -961,7 +1308,8 @@ func (s *Store) StoreTurnEmbedding(ctx context.Context, turnID string, embedding
 		}
 	}()
 
-	if err := bumpTQVectorGeneration(ctx, tx); err != nil {
+	generation, err := bumpGeneration(ctx, tx)
+	if err != nil {
 		return fmt.Errorf("mark conversation TQ-MSE vectors stale: %w", err)
 	}
 
@@ -985,7 +1333,8 @@ func (s *Store) StoreTurnEmbedding(ctx context.Context, turnID string, embedding
 		return err
 	}
 	committed = true
-	_ = s.closeTQLocked()
+	s.retireTQLocked()
+	s.recordWrite(storeWrite{generation: generation, embeddings: []string{turnID}})
 	return nil
 }
 
@@ -1012,7 +1361,8 @@ func (s *Store) StoreTurnEmbeddingBatch(ctx context.Context, turnIDs []string, e
 		}
 	}()
 
-	if err := bumpTQVectorGeneration(ctx, tx); err != nil {
+	generation, err := bumpGeneration(ctx, tx)
+	if err != nil {
 		return fmt.Errorf("mark conversation TQ-MSE vectors stale: %w", err)
 	}
 
@@ -1041,7 +1391,8 @@ func (s *Store) StoreTurnEmbeddingBatch(ctx context.Context, turnIDs []string, e
 		return err
 	}
 	committed = true
-	_ = s.closeTQLocked()
+	s.retireTQLocked()
+	s.recordWrite(storeWrite{generation: generation, embeddings: append([]string(nil), turnIDs...)})
 	return nil
 }
 
@@ -1111,13 +1462,21 @@ func exportTurnEmbeddingsFrom(ctx context.Context, q sqlQuerier, dims int) ([]st
 }
 
 // RebuildTQVectorStore refreshes the compact TQ-MSE turn-vector sidecar from SQL embeddings.
+//
+// When this store holds the sidecar of an earlier generation and made every
+// write since, it derives the new sidecar from that one and from the
+// embeddings it wrote, which gives the same file as reading every embedding.
 func (s *Store) RebuildTQVectorStore(ctx context.Context) (int, error) {
+	if count, done, err := s.updateTQVectorStore(ctx); done || err != nil {
+		return count, err
+	}
 	generation, ids, embeddings, err := s.exportTurnEmbeddingsSnapshot(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("export conversation turn embeddings: %w", err)
 	}
 
 	s.tqMu.Lock()
+	s.dropTQBaseLocked()
 	if err := s.closeTQLocked(); err != nil {
 		s.tqMu.Unlock()
 		return 0, err
@@ -1178,6 +1537,139 @@ func (s *Store) RebuildTQVectorStore(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return count, nil
+}
+
+// updateTQVectorStore brings the sidecar up to date from the sidecar this
+// store holds and the embeddings it wrote since that one was current. done
+// reports whether it did; when it did not, and gives no error, the sidecar is
+// to be rebuilt from every stored embedding.
+func (s *Store) updateTQVectorStore(ctx context.Context) (count int, done bool, err error) {
+	var (
+		generation int64
+		sum        string
+		staging    string
+		current    bool // the loaded sidecar already holds this generation
+	)
+	prepared, err := func() (bool, error) {
+		// The base stays mapped while its codes are copied.
+		s.tqMu.RLock()
+		defer s.tqMu.RUnlock()
+		base, baseGeneration := s.tq, s.tqGeneration
+		if base == nil {
+			base, baseGeneration = s.tqBase, s.tqBaseGeneration
+		}
+		if base == nil {
+			return false, nil
+		}
+
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return false, err
+		}
+		metadata, err := tqVectorMetadataFrom(ctx, tx)
+		if err != nil {
+			_ = tx.Rollback()
+			return false, err
+		}
+		generation = metadata.generation
+		writes, ok := s.writesBetween(baseGeneration, generation)
+		if !ok {
+			_ = tx.Rollback()
+			return false, nil
+		}
+		// The sidecar must hold as many vectors as there are embeddings. It
+		// does when every writer advances the generation; one that does not
+		// is told by the count, which the database keeps in an index.
+		var stored int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM conv_turn_embeddings`).Scan(&stored); err != nil {
+			_ = tx.Rollback()
+			return false, err
+		}
+		if len(writes) == 0 && base == s.tq {
+			_ = tx.Rollback()
+			// Nothing was written since the loaded sidecar was checked. It
+			// is current unless its file was replaced or removed meanwhile.
+			current = base.IsFileAt(s.tqPath) && base.VectorCount() == stored
+			count = base.VectorCount()
+			return current, nil
+		}
+		changes := newEmbeddingChanges(writes)
+		ids, embeddings, err := changes.read(ctx, tx, s.dims)
+		_ = tx.Rollback()
+		if err != nil {
+			return false, fmt.Errorf("read changed conversation turn embeddings: %w", err)
+		}
+
+		stagingFile, err := os.CreateTemp(filepath.Dir(s.tqPath), ".turn_embeddings-*.tqmse")
+		if err != nil {
+			return false, fmt.Errorf("create conversation TQ-MSE staging path: %w", err)
+		}
+		staging = stagingFile.Name()
+		if err := stagingFile.Close(); err != nil {
+			return false, err
+		}
+		count, sum, err = storepkg.UpdateTQVectorStoreAtPath(ctx, staging, base, changes.changed, ids, embeddings, storepkg.TQVectorBuildOptions{
+			Dims: s.dims,
+			Bits: 4,
+			Seed: 42,
+		})
+		if errors.Is(err, storepkg.ErrTQVectorUpdateUnfit) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		// A store without embeddings has no sidecar; the rebuild removes it.
+		return count > 0 && count == stored, nil
+	}()
+	if staging != "" {
+		defer func() { _ = os.Remove(staging) }()
+	}
+	if err != nil || !prepared {
+		return 0, false, err
+	}
+	if current {
+		if err := s.finalizeEmbeddingFormat(ctx); err != nil {
+			return 0, true, err
+		}
+		return count, true, nil
+	}
+
+	// Map the file just written, then move it into place: the mapping holds
+	// these bytes whatever another publisher puts at the path afterwards.
+	updated, err := storepkg.OpenTQVectorStoreAtPath(staging)
+	if err != nil {
+		return 0, false, fmt.Errorf("open updated conversation TQ-MSE vectors: %w", err)
+	}
+	if err := updated.Rename(s.tqPath); err != nil {
+		_ = updated.Close()
+		return 0, false, fmt.Errorf("publish conversation TQ-MSE vectors: %w", err)
+	}
+	if s.afterTQPublish != nil {
+		s.afterTQPublish()
+	}
+	s.tqMu.Lock()
+	clean, err := s.markTQVectorSidecarClean(ctx, generation, count, sum)
+	if err != nil || !clean {
+		s.tqMu.Unlock()
+		_ = updated.Close()
+		if err != nil {
+			return 0, true, err
+		}
+		return count, true, fmt.Errorf("conversation embeddings changed while refreshing compact TQ-MSE vectors")
+	}
+	old := s.tq
+	s.tq, s.tqGeneration = updated, generation
+	s.tqDerived++
+	s.dropTQBaseLocked()
+	s.tqMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	if err := s.finalizeEmbeddingFormat(ctx); err != nil {
+		return 0, true, err
+	}
+	return count, true, nil
 }
 
 func (s *Store) publishTQVectorStaging(ctx context.Context, generation int64, count int, stagingPath string) (bool, error) {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -150,13 +151,110 @@ func sessionContentHash(session *Session) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// indexSessionWithHash embeds the complete parsed snapshot before publishing it.
+// indexSessionWithHash embeds what changed in the parsed snapshot and publishes it.
+//
+// A turn's vector depends on its prompt and assistant message alone, and a
+// session mostly changes by growing. So the turns that are stored with the
+// same text keep their rows and vectors, and only the others are embedded and
+// written: indexing a session that gained a turn costs one turn, not the
+// session. With force, every turn is embedded and written again.
 func (idx *Indexer) indexSessionWithHash(ctx context.Context, session *Session, contentHash string) error {
 	if idx.embedder == nil {
 		return fmt.Errorf("conversation indexing requires an embedder")
 	}
+	if !idx.force {
+		// Another writer may change the store between reading the stored turns
+		// and writing the difference; then the difference is taken again.
+		for attempt := 0; attempt < 3; attempt++ {
+			err := idx.updateSession(ctx, session, contentHash)
+			if !errors.Is(err, errSessionChangedWhileIndexing) {
+				return err
+			}
+		}
+	}
+	return idx.replaceSession(ctx, session, contentHash)
+}
 
-	chunks := idx.chunker.ChunkSession(session)
+// replaceSession embeds every turn of the session and stores it whole.
+func (idx *Indexer) replaceSession(ctx context.Context, session *Session, contentHash string) error {
+	positions := make([]int, len(session.Turns))
+	for i := range positions {
+		positions[i] = i
+	}
+	turnIDs, embeddings, err := idx.embedTurns(ctx, session, positions)
+	if err != nil {
+		return err
+	}
+	if err := idx.store.ReplaceSessionWithEmbeddings(ctx, session, turnIDs, embeddings, contentHash); err != nil {
+		return fmt.Errorf("failed to publish session snapshot: %w", err)
+	}
+	return nil
+}
+
+// updateSession embeds and stores the turns of the session that differ from
+// its stored turns.
+func (idx *Indexer) updateSession(ctx context.Context, session *Session, contentHash string) error {
+	stored, err := idx.store.storedSession(ctx, session.ID)
+	if err != nil {
+		return fmt.Errorf("read stored session turns: %w", err)
+	}
+	if len(stored.turns) == 0 {
+		return idx.replaceSession(ctx, session, contentHash)
+	}
+	change := sessionChange{generation: stored.generation, stored: stored, turns: make(map[int]turnState, len(session.Turns))}
+	var embed []int // positions of the turns that need a vector
+	for position := range session.Turns {
+		turn := &session.Turns[position]
+		if _, twice := change.turns[turn.Index]; twice {
+			return fmt.Errorf("session %s has two turns with index %d", session.ID, turn.Index)
+		}
+		now := stateOfTurn(turn)
+		change.turns[turn.Index] = now
+		old, ok := stored.turns[turn.Index]
+		switch {
+		case !ok:
+			change.added = append(change.added, position)
+			embed = append(embed, position)
+		case old.text != now.text:
+			change.rewritten = append(change.rewritten, position)
+			embed = append(embed, position)
+		default:
+			if !old.timestamp.Equal(now.timestamp) || old.hasCode != now.hasCode || old.codeLangs != now.codeLangs ||
+				old.parentUUID != now.parentUUID || old.isSidechain != now.isSidechain {
+				change.retouched = append(change.retouched, position)
+			}
+			if !old.embedded {
+				embed = append(embed, position)
+			}
+		}
+	}
+	for index := range stored.turns {
+		if _, ok := change.turns[index]; !ok {
+			change.removed = append(change.removed, index)
+		}
+	}
+	sort.Ints(change.removed)
+	turnIDs, embeddings, err := idx.embedTurns(ctx, session, embed)
+	if err != nil {
+		return err
+	}
+	if err := idx.store.UpdateSessionWithEmbeddings(ctx, session, change, turnIDs, embeddings, contentHash); err != nil {
+		if errors.Is(err, errSessionChangedWhileIndexing) {
+			return err
+		}
+		return fmt.Errorf("failed to publish session snapshot: %w", err)
+	}
+	return nil
+}
+
+// embedTurns returns the vector of each turn of the session at positions,
+// with the turn IDs in sorted order. A turn longer than the model's context
+// is embedded in chunks, and its vector is their mean.
+func (idx *Indexer) embedTurns(ctx context.Context, session *Session, positions []int) ([]string, [][]float32, error) {
+	var chunks []TurnChunk
+	for _, position := range positions {
+		chunks = append(chunks, idx.chunker.ChunkTurn(session.ID, &session.Turns[position])...)
+	}
 	type turnEmbedding struct {
 		sum   []float32
 		count int
@@ -176,10 +274,10 @@ func (idx *Indexer) indexSessionWithHash(ctx context.Context, session *Session, 
 
 		embeddings, err := idx.embedder.EmbedDocuments(ctx, contents)
 		if err != nil {
-			return fmt.Errorf("failed to generate embeddings: %w", err)
+			return nil, nil, fmt.Errorf("failed to generate embeddings: %w", err)
 		}
 		if len(embeddings) != len(batch) {
-			return fmt.Errorf("embedding backend returned %d vectors for %d documents", len(embeddings), len(batch))
+			return nil, nil, fmt.Errorf("embedding backend returned %d vectors for %d documents", len(embeddings), len(batch))
 		}
 		for j, embedding := range embeddings {
 			turnID := fmt.Sprintf("%s:%d", batch[j].SessionID, batch[j].TurnIndex)
@@ -189,7 +287,7 @@ func (idx *Indexer) indexSessionWithHash(ctx context.Context, session *Session, 
 				pooled[turnID] = entry
 			}
 			if len(entry.sum) != len(embedding) {
-				return fmt.Errorf("inconsistent embedding dimensions for %s", turnID)
+				return nil, nil, fmt.Errorf("inconsistent embedding dimensions for %s", turnID)
 			}
 			for dim, value := range embedding {
 				entry.sum[dim] += value
@@ -214,11 +312,8 @@ func (idx *Indexer) indexSessionWithHash(ctx context.Context, session *Session, 
 		}
 		embeddings = append(embeddings, entry.sum)
 	}
-	if len(turnIDs) != len(session.Turns) {
-		return fmt.Errorf("generated embeddings for %d of %d turns", len(turnIDs), len(session.Turns))
+	if len(turnIDs) != len(positions) {
+		return nil, nil, fmt.Errorf("generated embeddings for %d of %d turns", len(turnIDs), len(positions))
 	}
-	if err := idx.store.ReplaceSessionWithEmbeddings(ctx, session, turnIDs, embeddings, contentHash); err != nil {
-		return fmt.Errorf("failed to publish session snapshot: %w", err)
-	}
-	return nil
+	return turnIDs, embeddings, nil
 }
