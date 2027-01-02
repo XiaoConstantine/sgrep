@@ -239,15 +239,22 @@ func TestNewWithConfig_RespectsPQExactRescoreEnvOverride(t *testing.T) {
 	}
 }
 
-func newUnitSearcher(t *testing.T, ms *mockStore) *Searcher {
+// newUnitEmbedder returns an embedder that answers from this process. A
+// searcher made without one embeds through the managed llama-server, which a
+// search would start and leave running on the user's port.
+func newUnitEmbedder(t *testing.T) *embed.Embedder {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"embedding":[` + zeroEmbeddingJSON(768) + `]}`))
 	}))
 	t.Cleanup(srv.Close)
-	e := embed.NewWithConfig(embed.Config{Endpoint: srv.URL, AutoStart: false})
-	return NewWithConfig(Config{Store: ms, Embedder: e})
+	return embed.NewWithConfig(embed.Config{Endpoint: srv.URL, AutoStart: false})
+}
+
+func newUnitSearcher(t *testing.T, ms *mockStore) *Searcher {
+	t.Helper()
+	return NewWithConfig(Config{Store: ms, Embedder: newUnitEmbedder(t)})
 }
 
 func zeroEmbeddingJSON(dims int) string {
@@ -316,7 +323,7 @@ func TestSearcher_Search_StoreError(t *testing.T) {
 	ms := &mockStore{
 		searchErr: errors.New("store error"),
 	}
-	s := New(ms)
+	s := newUnitSearcher(t, ms)
 
 	_, err := s.Search(context.Background(), "test query", 10, 2.0)
 	if err == nil {
@@ -352,7 +359,7 @@ func TestSearcher_Search_DifferentParams(t *testing.T) {
 			{ID: "doc1", FilePath: "/test.go", Content: "content"},
 		},
 	}
-	s := New(ms)
+	s := newUnitSearcher(t, ms)
 
 	r1, _ := s.Search(context.Background(), "test", 5, 1.0)
 	r2, _ := s.Search(context.Background(), "test", 10, 1.0)
@@ -373,6 +380,7 @@ func TestSearcher_Search_EventBox(t *testing.T) {
 
 	s := NewWithConfig(Config{
 		Store:    ms,
+		Embedder: newUnitEmbedder(t),
 		EventBox: eb,
 	})
 
@@ -401,7 +409,7 @@ func TestSearcher_ClearCache(t *testing.T) {
 			{ID: "doc1", FilePath: "/test.go", Content: "content"},
 		},
 	}
-	s := New(ms)
+	s := newUnitSearcher(t, ms)
 
 	_, _ = s.Search(context.Background(), "test query", 10, 2.0)
 	s.ClearCache()
