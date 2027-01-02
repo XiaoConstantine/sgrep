@@ -45,6 +45,7 @@ type TQVectorStore struct {
 	codesOffset int
 
 	quantizer *util.TQMSEQuantizer
+	metadata  []byte // the quantizer as the file holds it
 	ids       []string
 	idToIndex map[string]int
 }
@@ -248,15 +249,9 @@ func buildTQVectorStore(ctx context.Context, path string, ids []string, embeddin
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		vec := embeddings[i]
-		if len(vec) != dims {
-			return 0, fmt.Errorf("vector %s has %d dims, expected %d", id, len(vec), dims)
-		}
-		copy(norm, vec)
-		norm = util.NormalizeVector(norm)
-		encoded, err := encoder.EncodeInto(code, norm)
+		encoded, err := tqEncodeVector(encoder, code, norm, id, embeddings[i], dims)
 		if err != nil {
-			return 0, fmt.Errorf("encode vector %s: %w", id, err)
+			return 0, err
 		}
 		codes = append(codes, append([]byte(nil), encoded.Codes...))
 	}
@@ -327,18 +322,7 @@ func buildTQVectorStoreFromCodes(ctx context.Context, path string, ids []string,
 		return 0, err
 	}
 
-	header := make([]byte, tqVectorHeaderSize)
-	copy(header[0:4], tqVectorMagic)
-	binary.LittleEndian.PutUint32(header[4:8], tqVectorVersion)
-	binary.LittleEndian.PutUint32(header[8:12], uint32(dims))
-	binary.LittleEndian.PutUint32(header[12:16], uint32(bits))
-	binary.LittleEndian.PutUint32(header[16:20], uint32(len(items)))
-	binary.LittleEndian.PutUint32(header[20:24], uint32(codeSize))
-	binary.LittleEndian.PutUint32(header[24:28], uint32(metadataOffset))
-	binary.LittleEndian.PutUint32(header[28:32], uint32(len(metadata)))
-	binary.LittleEndian.PutUint32(header[32:36], uint32(indexOffset))
-	binary.LittleEndian.PutUint32(header[36:40], uint32(indexSize))
-	binary.LittleEndian.PutUint32(header[40:44], uint32(codesOffset))
+	header := tqVectorHeader(dims, bits, len(items), codeSize, len(metadata), indexSize)
 	if _, err := f.WriteAt(header, 0); err != nil {
 		_ = os.Remove(tmpPath)
 		return 0, err
@@ -547,6 +531,7 @@ func (s *TQVectorStore) load() error {
 	s.codeSize = codeSize
 	s.codesOffset = codesOffset
 	s.quantizer = q
+	s.metadata = data[metadataOffset : metadataOffset+metadataLen : metadataOffset+metadataLen]
 	s.ids = ids
 	s.idToIndex = idToIndex
 	return nil
@@ -564,6 +549,7 @@ func (s *TQVectorStore) Close() error {
 	if s.data != nil {
 		err = syscall.Munmap(s.data)
 		s.data = nil
+		s.metadata = nil
 	}
 	if s.file != nil {
 		if closeErr := s.file.Close(); err == nil {
@@ -575,7 +561,38 @@ func (s *TQVectorStore) Close() error {
 }
 
 // Path returns the compact artifact path.
-func (s *TQVectorStore) Path() string { return s.path }
+func (s *TQVectorStore) Path() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.path
+}
+
+// Rename moves the artifact's file to path, replacing any file there. The
+// store stays open on the file it mapped.
+func (s *TQVectorStore) Rename(path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.Rename(s.path, path); err != nil {
+		return err
+	}
+	s.path = path
+	return nil
+}
+
+// IsFileAt reports whether the file the store mapped is the file now at path.
+func (s *TQVectorStore) IsFileAt(path string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.file == nil {
+		return false
+	}
+	mapped, err := s.file.Stat()
+	if err != nil {
+		return false
+	}
+	current, err := os.Stat(path)
+	return err == nil && os.SameFile(mapped, current)
+}
 
 // VectorCount returns the number of compressed vectors.
 func (s *TQVectorStore) VectorCount() int {
