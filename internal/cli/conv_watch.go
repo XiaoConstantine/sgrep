@@ -62,6 +62,9 @@ func watchConversations(ctx context.Context, indexer *conv.Indexer, parsers []pa
 
 	cache := newOpenCodeSessionCache(parsers)
 	cursorThrottle := make(map[string]time.Time)
+	// A session's file grows with every message; the follower reads what is
+	// new of it.
+	follower := parser.NewFollower()
 
 	var debounce *time.Timer
 	pending := make(map[string]watchJob)
@@ -75,7 +78,7 @@ func watchConversations(ctx context.Context, indexer *conv.Indexer, parsers []pa
 			debounce.Stop()
 		}
 		debounce = time.AfterFunc(opts.debounce, func() {
-			processConvJobs(ctx, indexer, pending, &mu, opts.verbose)
+			processConvJobs(ctx, indexer, follower, pending, &mu, opts.verbose)
 		})
 		mu.Unlock()
 	}
@@ -191,7 +194,9 @@ func indexConversationsOnce(ctx context.Context, indexer *conv.Indexer, parsers 
 	return nil
 }
 
-func processConvJobs(ctx context.Context, indexer *conv.Indexer, pending map[string]watchJob, mu *sync.Mutex, verbose bool) {
+// processConvJobs indexes the session files that changed and brings what is
+// derived from the stored sessions up to date.
+func processConvJobs(ctx context.Context, indexer *conv.Indexer, follower *parser.Follower, pending map[string]watchJob, mu *sync.Mutex, verbose bool) {
 	mu.Lock()
 	jobs := make([]watchJob, 0, len(pending))
 	for _, job := range pending {
@@ -202,9 +207,9 @@ func processConvJobs(ctx context.Context, indexer *conv.Indexer, pending map[str
 	}
 	mu.Unlock()
 
-	var indexedTurns int
+	var indexedSessions int
 	for _, job := range jobs {
-		sessions, err := job.parser.Parse(job.path)
+		sessions, err := follower.Parse(job.parser, job.path)
 		if err != nil {
 			if verbose {
 				fmt.Fprintf(os.Stderr, "Warning: parse failed for %s: %v\n", job.path, err)
@@ -230,22 +235,23 @@ func processConvJobs(ctx context.Context, indexer *conv.Indexer, pending map[str
 			fmt.Printf("Indexed %d sessions (%d turns) from %s\n",
 				result.SessionsIndexed, result.TurnsIndexed, job.path)
 		}
-		indexedTurns += result.TurnsIndexed
+		indexedSessions += result.SessionsIndexed
 	}
-	if indexedTurns > 0 {
-		vecCount, err := indexer.RebuildTQVectorStore(ctx)
-		if err != nil {
-			if verbose {
-				fmt.Fprintf(os.Stderr, "Warning: refresh compact TQ-MSE conversation vectors failed: %v\n", err)
-			}
-			return
-		}
+	if indexedSessions == 0 {
+		return
+	}
+	// The recall index is made of the stored text alone, so it is refreshed
+	// whether or not every turn has its vector.
+	vecCount, err := indexer.RebuildTQVectorStore(ctx)
+	if err != nil {
 		if verbose {
-			fmt.Printf("Refreshed compact TQ-MSE conversation vectors (%d turns)\n", vecCount)
+			fmt.Fprintf(os.Stderr, "Warning: refresh compact TQ-MSE conversation vectors failed: %v\n", err)
 		}
-		if _, err := indexer.RefreshRecallIndex(ctx); err != nil && verbose {
-			fmt.Fprintf(os.Stderr, "Warning: refresh conversation recall index failed: %v\n", err)
-		}
+	} else if verbose {
+		fmt.Printf("Refreshed compact TQ-MSE conversation vectors (%d turns)\n", vecCount)
+	}
+	if _, err := indexer.RefreshRecallIndex(ctx); err != nil && verbose {
+		fmt.Fprintf(os.Stderr, "Warning: refresh conversation recall index failed: %v\n", err)
 	}
 }
 
