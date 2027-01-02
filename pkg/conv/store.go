@@ -1238,8 +1238,8 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (*Session, err
 
 	// Get turns
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT turn_index, user_content, assistant_content, timestamp, has_code,
-		       code_langs, parent_uuid, is_sidechain
+		SELECT turn_index, `+turnContentColumns+`, timestamp, has_code,
+		       CAST(code_langs AS BLOB), CAST(parent_uuid AS BLOB), is_sidechain
 		FROM conv_turns WHERE session_id = ? ORDER BY turn_index
 	`, sessionID)
 	if err != nil {
@@ -1299,7 +1299,7 @@ func (s *Store) VectorSearch(ctx context.Context, embedding []float32, limit int
 	// Get all embeddings and compute similarity manually
 	// This is less efficient than native vector search but works with any SQLite
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT e.turn_id, e.embedding, t.session_id, t.turn_index, t.user_content, t.assistant_content
+		SELECT CAST(e.turn_id AS BLOB), e.embedding, CAST(t.session_id AS BLOB), t.turn_index, `+joinedTurnContentColumns+`
 		FROM conv_turn_embeddings e
 		JOIN conv_turns t ON e.turn_id = t.id
 	`)
@@ -1450,7 +1450,14 @@ func (s *Store) finishTQSearch(ctx context.Context, generation int64, results []
 // as a timestamp in ten layouts and copies the value for each failure, which
 // costs more than the query itself for long messages; it returns BLOBs as
 // they are.
+//
+// A message that is nothing but a date would besides come back as a time,
+// printed in another layout than it was written in.
 const turnContentColumns = `CAST(user_content AS BLOB), CAST(assistant_content AS BLOB)`
+
+// joinedTurnContentColumns is turnContentColumns in a query that names the
+// turns t.
+const joinedTurnContentColumns = `CAST(t.user_content AS BLOB), CAST(t.assistant_content AS BLOB)`
 
 func (s *Store) loadSearchResultsByTurnID(ctx context.Context, ids []string) (map[string]SearchResult, error) {
 	results := make(map[string]SearchResult, len(ids))
@@ -1505,11 +1512,10 @@ func (s *Store) HybridSearch(ctx context.Context, embedding []float32, queryTerm
 	// Then get FTS results
 	ftsQuery := `
 		SELECT
-			t.id,
-			t.session_id,
+			CAST(t.id AS BLOB),
+			CAST(t.session_id AS BLOB),
 			t.turn_index,
-			t.user_content,
-			t.assistant_content,
+			` + joinedTurnContentColumns + `,
 			bm25(conv_turns_fts) as bm25_score
 		FROM conv_turns_fts fts
 		JOIN conv_turns t ON t.rowid = fts.rowid
@@ -1559,7 +1565,7 @@ func (s *Store) HybridSearch(ctx context.Context, embedding []float32, queryTerm
 			// Need to fetch full result
 			var r SearchResult
 			err := s.db.QueryRowContext(ctx, `
-				SELECT id, session_id, turn_index, user_content, assistant_content
+				SELECT CAST(id AS BLOB), CAST(session_id AS BLOB), turn_index, `+turnContentColumns+`
 				FROM conv_turns WHERE id = ?
 			`, turnID).Scan(&r.TurnID, &r.SessionID, &r.TurnIndex, &r.UserContent, &r.AssistContent)
 			if err == nil {
@@ -1606,7 +1612,7 @@ func (s *Store) FilteredSearch(ctx context.Context, embedding []float32, opts Se
 
 	// Get filtered turns with embeddings
 	query := fmt.Sprintf(`
-		SELECT e.turn_id, e.embedding, t.session_id, t.turn_index, t.user_content, t.assistant_content
+		SELECT CAST(e.turn_id AS BLOB), e.embedding, CAST(t.session_id AS BLOB), t.turn_index, `+joinedTurnContentColumns+`
 		FROM conv_turn_embeddings e
 		JOIN conv_turns t ON e.turn_id = t.id
 		JOIN conv_sessions sess ON t.session_id = sess.id
@@ -1829,11 +1835,10 @@ func (s *Store) KeywordSearch(ctx context.Context, queryTerms string, opts Searc
 
 	query := fmt.Sprintf(`
 		SELECT
-			t.id,
-			t.session_id,
+			CAST(t.id AS BLOB),
+			CAST(t.session_id AS BLOB),
 			t.turn_index,
-			t.user_content,
-			t.assistant_content,
+			`+joinedTurnContentColumns+`,
 			bm25(conv_turns_fts) as bm25_score
 		FROM conv_turns_fts fts
 		JOIN conv_turns t ON t.rowid = fts.rowid
