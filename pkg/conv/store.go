@@ -73,6 +73,11 @@ type Store struct {
 	recall        *recallIndex
 	recallDerived int // recall indexes this store derived from the previous one
 
+	// The table of files whose sessions this store indexed; see
+	// store_files.go.
+	filesMu   sync.Mutex
+	filesMade bool
+
 	// What this store holds of the sessions it indexed last; see
 	// store_sessions.go.
 	sessionMu     sync.Mutex

@@ -22,6 +22,9 @@ type Indexer struct {
 	embedder DocumentEmbedder
 	chunker  *Chunker
 	force    bool
+	reader   string // this program, to the files it reads; see IndexFile
+
+	afterFileIndexed func() // test hook after a file's sessions are indexed and before the file is remembered
 }
 
 // IndexerConfig configures the indexer.
@@ -44,6 +47,7 @@ func NewIndexer(cfg IndexerConfig) *Indexer {
 		embedder: cfg.Embedder,
 		chunker:  chunker,
 		force:    cfg.Force,
+		reader:   thisProgram(),
 	}
 }
 
@@ -59,8 +63,16 @@ type IndexResult struct {
 
 // IndexSessions indexes a batch of parsed sessions.
 func (idx *Indexer) IndexSessions(ctx context.Context, sessions []*Session) (*IndexResult, error) {
+	result, _ := idx.indexSessions(ctx, sessions)
+	return result, nil
+}
+
+// indexSessions indexes sessions, and returns the content hash of each that
+// it indexed or found indexed.
+func (idx *Indexer) indexSessions(ctx context.Context, sessions []*Session) (*IndexResult, map[string]string) {
 	startTime := time.Now()
 	result := &IndexResult{}
+	hashes := make(map[string]string, len(sessions))
 
 	if len(sessions) > 0 {
 		result.Agent = sessions[0].Agent
@@ -88,6 +100,7 @@ func (idx *Indexer) IndexSessions(ctx context.Context, sessions []*Session) (*In
 					continue
 				}
 				if missing == 0 {
+					hashes[session.ID] = contentHash
 					continue
 				}
 			}
@@ -98,12 +111,13 @@ func (idx *Indexer) IndexSessions(ctx context.Context, sessions []*Session) (*In
 			continue
 		}
 
+		hashes[session.ID] = contentHash
 		result.SessionsIndexed++
 		result.TurnsIndexed += len(session.Turns)
 	}
 
 	result.Duration = time.Since(startTime)
-	return result, nil
+	return result, hashes
 }
 
 // IndexSession indexes a single session unless its content-addressed snapshot is current.

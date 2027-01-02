@@ -192,3 +192,152 @@ func TestWatcherRefreshesRecallWhileVectorsAreIncomplete(t *testing.T) {
 		t.Fatalf("recall found turns %v, want turn 0", turns)
 	}
 }
+
+// countingClaude is the Claude Code parser, noting the files it is asked to
+// read.
+type countingClaude struct {
+	*parser.ClaudeParser
+	read []string
+}
+
+func (c *countingClaude) Parse(path string) ([]*conv.Session, error) {
+	c.read = append(c.read, filepath.Base(path))
+	return c.ClaudeParser.Parse(path)
+}
+
+// scatteredParser reads sessions that no single file holds, as the parsers
+// of some agents do.
+type scatteredParser struct {
+	path string
+	read int
+	err  error
+}
+
+func (p *scatteredParser) Parse(string) ([]*conv.Session, error) {
+	p.read++
+	if p.err != nil {
+		return nil, p.err
+	}
+	started := time.Date(2026, 4, 2, 9, 0, 0, 0, time.UTC)
+	return []*conv.Session{{
+		ID: "scattered", Agent: conv.AgentOpenCode, SourcePath: p.path, ProjectPath: "/repo", StartedAt: started,
+		Turns: []conv.Turn{{Index: 0, UserContent: "where is the budget kept", AssistContent: "in the ledger", Timestamp: started}},
+	}}, nil
+}
+func (p *scatteredParser) Discover() ([]string, error) { return []string{p.path}, nil }
+func (p *scatteredParser) AgentType() conv.AgentType   { return conv.AgentOpenCode }
+func (p *scatteredParser) DefaultPath() string         { return filepath.Dir(p.path) }
+
+// An indexing pass reads the files that hold their sessions whole only when
+// they changed, and everything else each time.
+func TestIndexingPassReadsOnlyTheFilesThatChanged(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	const dims = 768
+	store, err := conv.NewStore(conv.StoreConfig{DBPath: filepath.Join(dir, "store", "conv.db"), Dims: dims})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	indexer := conv.NewIndexer(conv.IndexerConfig{Store: store, Embedder: sameVectorEmbedder{dims: dims}})
+	claude := &countingClaude{ClaudeParser: parser.NewClaudeParserWithPath(filepath.Join(dir, "claude"))}
+	scattered := &scatteredParser{path: filepath.Join(dir, "scattered", "session")}
+	if !parser.SelfContained(claude) || parser.SelfContained(scattered) {
+		t.Fatal("the parsers are not told apart")
+	}
+
+	clock := time.Now().Add(-time.Hour)
+	// The path of the scattered sessions is a file that never changes: it
+	// says nothing of whether they did.
+	if err := os.MkdirAll(filepath.Dir(scattered.path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scattered.path, []byte("an index of parts kept elsewhere\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(scattered.path, clock, clock); err != nil {
+		t.Fatal(err)
+	}
+	say := func(session, role, text string) {
+		t.Helper()
+		path := filepath.Join(dir, "claude", "projects", "repo", session+".jsonl")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		clock = clock.Add(time.Second)
+		line, err := json.Marshal(map[string]any{
+			"sessionId": session, "type": role, "cwd": "/repo", "timestamp": clock.UTC().Format(time.RFC3339),
+			"message": map[string]any{"role": role, "content": text},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.Write(append(line, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Long enough ago for the file to be left alone since.
+		if err := os.Chtimes(path, clock, clock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass := func(name string, wantRead ...string) {
+		t.Helper()
+		claude.read = nil
+		before := scattered.read
+		if err := indexConversationsOnce(ctx, indexer, []parser.Parser{claude, scattered}, false); err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(claude.read) != fmt.Sprint(wantRead) {
+			t.Fatalf("%s: read the session files %v, want %v", name, claude.read, wantRead)
+		}
+		if scattered.read != before+1 {
+			t.Fatalf("%s: read the sessions that no file holds %d times", name, scattered.read-before)
+		}
+	}
+	turns := func(session string) int {
+		t.Helper()
+		stored, err := store.GetSession(ctx, session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(stored.Turns)
+	}
+
+	say("one", "user", "how do we rotate the signing key")
+	say("one", "assistant", "with the rotate command")
+	say("two", "user", "where are the migrations")
+	say("two", "assistant", "in the schema directory")
+	pass("the first pass", "one.jsonl", "two.jsonl")
+	pass("a pass with nothing new")
+	say("two", "user", "and who runs them")
+	say("two", "assistant", "the deploy job")
+	pass("a pass after a session went on", "two.jsonl")
+	pass("a pass with nothing new")
+	if one, two, rest := turns("one"), turns("two"), turns("scattered"); one != 1 || two != 2 || rest != 1 {
+		t.Fatalf("the store holds %d, %d and %d turns", one, two, rest)
+	}
+	// What reading a path failed with is told apart from what indexing
+	// failed with.
+	unreadable := errors.New("unreadable")
+	scattered.err = unreadable
+	if result, parseErr, err := indexConversationPath(ctx, indexer, scattered, scattered.path); result != nil || !errors.Is(parseErr, unreadable) || err != nil {
+		t.Fatalf("a path that could not be read gave %+v, %v, %v", result, parseErr, err)
+	}
+	broken := filepath.Join(dir, "claude", "projects", "repo", "absent.jsonl")
+	if result, parseErr, err := indexConversationPath(ctx, indexer, claude, broken); result != nil || !errors.Is(parseErr, os.ErrNotExist) || err != nil {
+		t.Fatalf("a file that is not there gave %+v, %v, %v", result, parseErr, err)
+	}
+
+	// Recall follows what the passes stored.
+	found, err := store.RecallSearch(ctx, "who runs the migrations", nil, nil, 5)
+	if err != nil || len(found) == 0 || found[0].SessionID != "two" || found[0].TurnIndex != 1 {
+		t.Fatalf("recall after the passes: %+v, %v", found, err)
+	}
+}

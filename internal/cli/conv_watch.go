@@ -154,17 +154,13 @@ func indexConversationsOnce(ctx context.Context, indexer *conv.Indexer, parsers 
 		}
 
 		for _, path := range paths {
-			sessions, err := p.Parse(path)
-			if err != nil {
+			result, parseErr, err := indexConversationPath(ctx, indexer, p, path)
+			if parseErr != nil {
 				if verbose {
-					fmt.Fprintf(os.Stderr, "Warning: parse failed for %s: %v\n", path, err)
+					fmt.Fprintf(os.Stderr, "Warning: parse failed for %s: %v\n", path, parseErr)
 				}
 				continue
 			}
-			if len(sessions) == 0 {
-				continue
-			}
-			result, err := indexer.IndexSessions(ctx, sessions)
 			if err != nil {
 				if verbose {
 					fmt.Fprintf(os.Stderr, "Warning: index failed: %v\n", err)
@@ -192,6 +188,34 @@ func indexConversationsOnce(ctx context.Context, indexer *conv.Indexer, parsers 
 		fmt.Printf("Initial index complete: %d sessions, %d turns\n", totalSessions, totalTurns)
 	}
 	return nil
+}
+
+// indexConversationPath indexes the sessions at one of the paths that a
+// parser discovered. parseErr is what reading the path failed with.
+//
+// A path that is a file holding its sessions whole is not read when the
+// store holds its sessions and the file has not changed since.
+func indexConversationPath(ctx context.Context, indexer *conv.Indexer, p parser.Parser, path string) (result *conv.IndexResult, parseErr, err error) {
+	if !parser.SelfContained(p) {
+		sessions, err := p.Parse(path)
+		if err != nil {
+			return nil, err, nil
+		}
+		if len(sessions) == 0 {
+			return &conv.IndexResult{Agent: p.AgentType()}, nil, nil
+		}
+		result, err := indexer.IndexSessions(ctx, sessions)
+		return result, nil, err
+	}
+	result, err = indexer.IndexFile(ctx, p.AgentType(), path, func() ([]*conv.Session, error) {
+		sessions, err := p.Parse(path)
+		parseErr = err
+		return sessions, err
+	})
+	if parseErr != nil {
+		return nil, parseErr, nil
+	}
+	return result, nil, err
 }
 
 // processConvJobs indexes the session files that changed and brings what is

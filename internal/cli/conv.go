@@ -654,17 +654,11 @@ func runConvIndex(cmd *cobra.Command, args []string) error {
 		}
 
 		for _, path := range paths {
-			sessions, err := p.Parse(path)
-			if err != nil {
-				fmt.Printf("  Warning: parse failed for %s: %v\n", path, err)
+			result, parseErr, err := indexConversationPath(ctx, indexer, p, path)
+			if parseErr != nil {
+				fmt.Printf("  Warning: parse failed for %s: %v\n", path, parseErr)
 				continue
 			}
-
-			if len(sessions) == 0 {
-				continue
-			}
-
-			result, err := indexer.IndexSessions(ctx, sessions)
 			if err != nil {
 				fmt.Printf("  Warning: index failed: %v\n", err)
 				continue

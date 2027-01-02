@@ -88,6 +88,16 @@ func ParseAll() ([]*conv.Session, error) {
 	return allSessions, nil
 }
 
+// SelfContained reports whether each path that p discovers is a file that
+// holds its sessions whole, so that what Parse returns for the path depends
+// on that file alone and a file that has not changed need not be parsed
+// again. The other formats keep a session in several files, or in a database
+// that is written to beside its file.
+func SelfContained(p Parser) bool {
+	_, ok := p.(lineFormat)
+	return ok
+}
+
 // lineFormat is a session format whose files hold one JSON value a line, as
 // the files of most agents do. Such a file is read in two steps: each line
 // makes a record, and the records of the file, in line order, make its
