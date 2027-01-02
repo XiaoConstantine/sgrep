@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -317,5 +318,90 @@ func TestClaudeParserReadsTheConversationAmongTheAgentsRecords(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("turns are %+v, want %+v", got, want)
+	}
+}
+
+// A subagent's transcript is a file of its own below the session that started
+// it, and each of its lines names that session.
+func TestClaudeParserLeavesASubagentsTranscriptOutOfItsSession(t *testing.T) {
+	base := t.TempDir()
+	write := func(path string, lines ...string) string {
+		t.Helper()
+		path = filepath.Join(base, "projects", "p", path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	line := func(session, kind, at, text string, sidechain bool) string {
+		extra := ""
+		if sidechain {
+			extra = `,"isSidechain":true,"agentId":"a1"`
+		}
+		return `{"type":"` + kind + `","sessionId":"` + session + `","cwd":"/repo/app","version":"2.1.0","timestamp":"2026-03-01T10:00:` + at + `Z"` + extra +
+			`,"message":{"role":"` + kind + `","content":"` + text + `"}}`
+	}
+	p := NewClaudeParserWithPath(base)
+	turns := func(path string) []string {
+		t.Helper()
+		sessions, err := p.Parse(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, session := range sessions {
+			if session.ID != "s1" {
+				t.Errorf("parsed session %q", session.ID)
+			}
+			for _, turn := range session.Turns {
+				got = append(got, turn.UserContent+" / "+turn.AssistContent)
+			}
+		}
+		return got
+	}
+
+	session := write("s1.jsonl",
+		line("s1", "user", "01", "find where tokens are refreshed", false),
+		line("s1", "assistant", "09", "in the session middleware", false),
+	)
+	subagent := write(filepath.Join("s1", "subagents", "agent-a1.jsonl"),
+		line("s1", "user", "02", "search the repository for token refresh", true),
+		line("s1", "assistant", "08", "middleware/session.go refreshes them", true),
+	)
+	if got := turns(subagent); len(got) != 0 {
+		t.Errorf("the subagent's transcript was read as its session, with turns %q", got)
+	}
+	if got, want := turns(session), []string{"find where tokens are refreshed / in the session middleware"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the session has turns %q, want %q", got, want)
+	}
+
+	// A session's own file holds the session, whatever its lines are marked
+	// as: older versions wrote what subagents said among the session's lines.
+	inline := write("s1.jsonl",
+		line("s1", "user", "01", "find where tokens are refreshed", false),
+		line("s1", "user", "02", "search the repository for token refresh", true),
+		line("s1", "assistant", "08", "middleware/session.go refreshes them", true),
+	)
+	if got := turns(inline); len(got) != 2 {
+		t.Errorf("the session has turns %q, want the subagent's among them", got)
+	}
+	marked := write("s1.jsonl",
+		line("s1", "user", "02", "search the repository for token refresh", true),
+		line("s1", "assistant", "08", "middleware/session.go refreshes them", true),
+	)
+	if got := turns(marked); len(got) != 1 {
+		t.Errorf("the session's own file gave turns %q", got)
+	}
+	// So does another file that holds lines of the session that are not a
+	// subagent's.
+	other := write("s2.jsonl",
+		line("s1", "user", "01", "find where tokens are refreshed", false),
+		line("s1", "assistant", "08", "middleware/session.go refreshes them", true),
+	)
+	if got := turns(other); len(got) != 1 {
+		t.Errorf("a file with the session's lines gave turns %q", got)
 	}
 }

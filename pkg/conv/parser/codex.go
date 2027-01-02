@@ -171,6 +171,15 @@ func (p *CodexParser) recordsToSession(records []any, sourcePath string) *conv.S
 	for _, record := range records {
 		entry := record.(*codexRecord)
 		if meta := entry.meta; meta != nil {
+			// A thread that was forked from another starts with its own
+			// metadata and goes on with the history of the other, whose
+			// metadata is part of it. The session is the one named first:
+			// named after the other, it would take the other's place in
+			// the store, and the other its place, each time either was
+			// indexed.
+			if session.ID != "" && meta.ID != session.ID {
+				continue
+			}
 			session.ID = meta.ID
 			session.ProjectPath = meta.CWD
 			session.ProjectName = filepath.Base(meta.CWD)

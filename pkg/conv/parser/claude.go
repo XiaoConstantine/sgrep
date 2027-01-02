@@ -163,6 +163,9 @@ func (p *ClaudeParser) assemble(records []any, sourcePath string) ([]*conv.Sessi
 	// Convert to sessions
 	var sessions []*conv.Session
 	for sessionID, messages := range sessionMessages {
+		if subagentTranscript(sessionID, messages, sourcePath) {
+			continue
+		}
 		session := p.messagesToSession(sessionID, messages, sourcePath)
 		if session != nil && len(session.Turns) > 0 {
 			sessions = append(sessions, session)
@@ -170,6 +173,27 @@ func (p *ClaudeParser) assemble(records []any, sourcePath string) ([]*conv.Sessi
 	}
 
 	return sessions, nil
+}
+
+// subagentTranscript reports whether messages are what a subagent of the
+// session said. Claude Code writes that to a file of the subagent's, each
+// line marked as off the session's main line and naming the session. It is
+// not the session: read as the session, it would take the session's place
+// in the store, and the session its place, each time either file was
+// indexed.
+//
+// Older versions wrote such lines into the session's own file, among the
+// session's; those stay turns of the session.
+func subagentTranscript(sessionID string, messages []*claudeRecord, sourcePath string) bool {
+	if strings.TrimSuffix(filepath.Base(sourcePath), ".jsonl") == sessionID {
+		return false
+	}
+	for _, message := range messages {
+		if !message.isSidechain {
+			return false
+		}
+	}
+	return true
 }
 
 // messagesToSession converts Claude messages to a Session. It orders the

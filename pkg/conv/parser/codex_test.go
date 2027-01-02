@@ -345,3 +345,64 @@ func TestCodexParser_ParseLargeJSONLLine(t *testing.T) {
 		t.Fatalf("expected large user content to round-trip, got length %d", len(sessions[0].Turns[0].UserContent))
 	}
 }
+
+// A thread forked from another starts with its own metadata and goes on with
+// the other's history, metadata included.
+func TestCodexParserNamesAForkedThreadAfterItsOwnMetadata(t *testing.T) {
+	write := func(name string, lines ...string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	parse := func(path string) *conv.Session {
+		t.Helper()
+		sessions, err := NewCodexParserWithPath(t.TempDir()).Parse(path)
+		if err != nil || len(sessions) != 1 {
+			t.Fatalf("parsed %d sessions, %v", len(sessions), err)
+		}
+		return sessions[0]
+	}
+
+	fork := parse(write("rollout-fork.jsonl",
+		`{"timestamp":"2026-05-02T10:00:00Z","type":"session_meta","payload":{"id":"fork","forked_from_id":"parent","cwd":"/repo/fork","model_provider":"openai","git":{"branch":"side","commit_hash":"f00"}}}`,
+		`{"timestamp":"2026-05-02T10:00:01Z","type":"session_meta","payload":{"id":"parent","cwd":"/repo/parent","model_provider":"other","git":{"branch":"main","commit_hash":"a11"}}}`,
+		`{"timestamp":"2026-05-02T10:00:01Z","type":"message","payload":{"role":"user","content":"what the parent was asked"}}`,
+		`{"timestamp":"2026-05-02T10:00:01Z","type":"message","payload":{"role":"assistant","content":"what the parent answered"}}`,
+		`{"timestamp":"2026-05-02T10:00:05Z","type":"message","payload":{"role":"user","content":"what the fork was asked"}}`,
+		`{"timestamp":"2026-05-02T10:00:09Z","type":"message","payload":{"role":"assistant","content":"what the fork answered"}}`,
+	))
+	if fork.ID != "fork" || fork.ProjectPath != "/repo/fork" || fork.ProjectName != "fork" || fork.GitBranch != "side" ||
+		fork.GitCommit != "f00" || fork.AgentVersion != "openai" || !fork.StartedAt.Equal(time.Date(2026, 5, 2, 10, 0, 0, 0, time.UTC)) {
+		t.Errorf("the forked thread is session %q of %s (%s) on %s at %s by %q, started %s; want what its own metadata says",
+			fork.ID, fork.ProjectPath, fork.ProjectName, fork.GitBranch, fork.GitCommit, fork.AgentVersion, fork.StartedAt)
+	}
+	// The history it came with is part of what it holds.
+	if len(fork.Turns) != 2 || fork.Turns[0].UserContent != "what the parent was asked" || fork.Turns[1].AssistContent != "what the fork answered" {
+		t.Errorf("the forked thread has turns %+v", fork.Turns)
+	}
+
+	// A thread's own metadata, written again, is still its metadata.
+	moved := parse(write("rollout-moved.jsonl",
+		`{"timestamp":"2026-05-02T10:00:00Z","type":"session_meta","payload":{"id":"thread","cwd":"/repo/first","git":{"branch":"main"}}}`,
+		`{"timestamp":"2026-05-02T10:00:05Z","type":"message","payload":{"role":"user","content":"a question"}}`,
+		`{"timestamp":"2026-05-02T10:00:09Z","type":"message","payload":{"role":"assistant","content":"an answer"}}`,
+		`{"timestamp":"2026-05-02T11:00:00Z","type":"session_meta","payload":{"id":"thread","cwd":"/repo/second","git":{"branch":"next"}}}`,
+	))
+	if moved.ID != "thread" || moved.ProjectPath != "/repo/second" || moved.GitBranch != "next" {
+		t.Errorf("the thread is session %q of %s on %s, want what its metadata said last", moved.ID, moved.ProjectPath, moved.GitBranch)
+	}
+
+	// Metadata that names no session names none: the next one does.
+	late := parse(write("rollout-late.jsonl",
+		`{"timestamp":"2026-05-02T10:00:00Z","type":"session_meta","payload":{"cwd":"/repo/unnamed"}}`,
+		`{"timestamp":"2026-05-02T10:00:01Z","type":"session_meta","payload":{"id":"named","cwd":"/repo/named"}}`,
+		`{"timestamp":"2026-05-02T10:00:05Z","type":"message","payload":{"role":"user","content":"a question"}}`,
+		`{"timestamp":"2026-05-02T10:00:09Z","type":"message","payload":{"role":"assistant","content":"an answer"}}`,
+	))
+	if late.ID != "named" || late.ProjectPath != "/repo/named" {
+		t.Errorf("the thread is session %q of %s", late.ID, late.ProjectPath)
+	}
+}
